@@ -5,6 +5,7 @@
 
 mod error_kind_retry;
 mod grounding;
+mod handed;
 pub(crate) mod loopback;
 mod stateless;
 
@@ -209,6 +210,47 @@ async fn an_unregistered_server_is_not_found() {
         .await
         .unwrap_err();
     assert_eq!(code_of(&err), Some(RefusalCode::NotFound));
+}
+
+#[tokio::test]
+async fn answered_protocol_versions_of_2025_are_accepted_and_sent_back() {
+    for version in ["2025-11-25", "2025-06-18", "2025-03-26"] {
+        let loopback = Loopback::default();
+        loopback.accept(ALICE, &["echo"]);
+        loopback.answer_protocol_version(version);
+        let engine = engine_on(&loopback).await;
+        engine
+            .call_tool("loop", &cred(ALICE), "echo", json!({}))
+            .await
+            .unwrap_or_else(|err| panic!("{version} must be accepted: {err}"));
+        let call = loopback
+            .seen()
+            .into_iter()
+            .find(|seen| seen.method == "tools/call")
+            .expect("tools/call");
+        assert_eq!(call.protocol_version.as_deref(), Some(version));
+        let initialize = loopback
+            .seen()
+            .into_iter()
+            .find(|seen| seen.method == "initialize")
+            .expect("initialize");
+        assert_eq!(initialize.params["protocolVersion"], "2025-11-25");
+    }
+}
+
+#[tokio::test]
+async fn an_older_protocol_version_is_refused_before_the_tool_call() {
+    let loopback = Loopback::default();
+    loopback.accept(ALICE, &["echo"]);
+    loopback.answer_protocol_version("2024-11-05");
+    let engine = engine_on(&loopback).await;
+    let err = engine
+        .call_tool("loop", &cred(ALICE), "echo", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(code_of(&err), Some(RefusalCode::ServiceUnavailable));
+    assert_eq!(loopback.count("tools/call"), 0);
+    assert_eq!(loopback.count("initialize"), 1);
 }
 
 /// A `tracing` writer that keeps every line, so a test can read them back.

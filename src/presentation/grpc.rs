@@ -80,6 +80,16 @@ fn bearer_credential(
     Ok(crate::domain::SensitiveString::new(credential.value))
 }
 
+fn handed_headers(headers: Vec<proto::Header>) -> Vec<crate::domain::CredentialHeader> {
+    headers
+        .into_iter()
+        .map(|header| crate::domain::CredentialHeader {
+            name: header.name,
+            value: crate::domain::SensitiveString::new(header.value),
+        })
+        .collect()
+}
+
 fn acting_identity(acting: proto::ActingIdentity) -> crate::domain::ActingIdentity {
     crate::domain::ActingIdentity::new(acting.user_id, acting.agent_id, acting.workflow_id)
 }
@@ -409,7 +419,11 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
         request: Request<proto::InvokeToolRequest>,
     ) -> Result<Response<proto::InvokeToolResponse>, Status> {
         self.require_operator_metadata(request.metadata()).await?;
-        refuse_credential_on_plaintext(&request, request.get_ref().credential.is_some())?;
+        refuse_credential_on_plaintext(
+            &request,
+            request.get_ref().credential.is_some()
+                || !request.get_ref().credential_headers.is_empty(),
+        )?;
         let req = request.into_inner();
         let tool_name = format!("{}.{}", req.server, req.tool);
         self.record_invocation(
@@ -423,6 +437,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
         let arguments: Value = serde_json::from_str(&req.arguments_json)
             .map_err(|e| Status::invalid_argument(format!("invalid arguments_json: {e}")))?;
         let credential = req.credential.map(bearer_credential).transpose()?;
+        let credential_headers = handed_headers(req.credential_headers);
         let acting = req.acting.map(acting_identity).unwrap_or_default();
         let result = self
             .state
@@ -434,6 +449,8 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                 &req.tool,
                 arguments,
                 credential,
+                &req.server_url,
+                credential_headers,
             )
             .await
             .map_err(internal)?;
@@ -462,20 +479,32 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                 .get_ref()
                 .bound_servers
                 .iter()
-                .any(|bound| bound.credential.is_some()),
+                .any(|bound| bound.credential.is_some() || !bound.credential_headers.is_empty()),
         )?;
         let listing = request.into_inner();
         let mut bound = Vec::new();
         for server in listing.bound_servers {
-            if let Some(credential) = server.credential {
-                bound.push((server.server, bearer_credential(credential)?));
+            let headers = handed_headers(server.credential_headers);
+            let credential = match server.credential {
+                Some(credential) => Some(bearer_credential(credential)?),
+                None => None,
+            };
+            if server.server_url.trim().is_empty() && credential.is_none() && headers.is_empty() {
+                continue;
             }
+            bound.push(crate::application::RemoteBinding {
+                server: server.server,
+                credential,
+                server_url: server.server_url,
+                headers,
+            });
         }
         let remote_tools = self
             .state
             .invocation_service
             .list_remote_tools(bound)
             .await
+            .map_err(internal)?
             .into_iter()
             .map(|tool| proto::ToolSummary {
                 name: tool.name,

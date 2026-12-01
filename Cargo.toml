@@ -25,7 +25,7 @@ axum = { version = "0.8", features = ["macros"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6.0"
-ed25519-dalek = "2.1"
+ed25519-dalek = "3.0"
 futures = "0.3"
 handlebars = "6.2"
 http = "1.1"

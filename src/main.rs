@@ -839,6 +839,8 @@ mod grpc_tls_tests {
                 bound_servers: vec![proto::BoundServer {
                     server: "not-registered".to_string(),
                     credential: Some(credential()),
+                    server_url: String::new(),
+                    credential_headers: Vec::new(),
                 }],
                 ..Default::default()
             }))
@@ -933,6 +935,8 @@ mod grpc_tls_tests {
             tool: tool.to_string(),
             arguments_json: r#"{"q":"hello"}"#.to_string(),
             credential,
+            server_url: String::new(),
+            credential_headers: Vec::new(),
         }
     }
 
@@ -997,6 +1001,8 @@ mod grpc_tls_tests {
                 bound_servers: vec![proto::BoundServer {
                     server: "loop".to_string(),
                     credential: Some(marker_credential()),
+                    server_url: String::new(),
+                    credential_headers: Vec::new(),
                 }],
             }))
             .await
@@ -1052,6 +1058,8 @@ mod grpc_tls_tests {
                 bound_servers: vec![proto::BoundServer {
                     server: "loop".to_string(),
                     credential: Some(marker_credential()),
+                    server_url: String::new(),
+                    credential_headers: Vec::new(),
                 }],
                 ..Default::default()
             }))

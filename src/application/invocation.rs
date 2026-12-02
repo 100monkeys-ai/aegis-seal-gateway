@@ -8,7 +8,7 @@ use crate::application::{
     WorkflowEngine,
 };
 use crate::domain::SealEnvelope;
-use crate::domain::{ActingIdentity, SensitiveString};
+use crate::domain::{ActingIdentity, CredentialHeader, SensitiveString};
 use crate::domain::{
     EphemeralCliToolRepository, JtiRepository, SealSessionRepository, SealSessionStatus,
     SecurityContextRepository, ToolWorkflow, WorkflowId,
@@ -23,6 +23,15 @@ use crate::infrastructure::metrics::{
 use crate::infrastructure::persistence::EventStore;
 use crate::infrastructure::seal::verify_and_extract;
 use std::time::Instant;
+
+/// One remote server a listing or call names. `server_url` is empty for a
+/// server this gateway registers. Header values are secrets of this call.
+pub struct RemoteBinding {
+    pub server: String,
+    pub credential: Option<SensitiveString>,
+    pub server_url: String,
+    pub headers: Vec<CredentialHeader>,
+}
 
 #[derive(Clone)]
 pub struct InvocationService {
@@ -75,9 +84,8 @@ impl InvocationService {
         authenticated_identity_kind: IdentityKind,
     ) -> Result<Value, GatewayError> {
         let unsecured_claims: serde_json::Value = decode_unverified(&envelope.security_token)
-            .map_err(|e| {
+            .inspect_err(|_| {
                 record_attestation("malformed");
-                e
             })?;
         let execution_id = unsecured_claims
             .get("exec_id")
@@ -103,11 +111,11 @@ impl InvocationService {
             &self.config.seal_jwt_issuer,
             &self.config.seal_jwt_audience,
         )
-        .map_err(|e| {
+        .inspect_err(|e| {
             // Signature-related rejection emits a dedicated outcome label;
             // `aegis_seal_signature_failures_total` is incremented inside
             // `verify_and_extract` itself.
-            match &e {
+            match e {
                 GatewayError::Seal(msg)
                     if msg.contains("signature") || msg.contains("public key") =>
                 {
@@ -115,7 +123,6 @@ impl InvocationService {
                 }
                 _ => record_attestation("malformed"),
             }
-            e
         })?;
 
         // JTI is REQUIRED — absence indicates a forged/legacy token (SEAL spec §9.1).
@@ -417,6 +424,7 @@ impl InvocationService {
     /// (AEGIS ADR-132 G1, G3). The credential is used for this call and
     /// dropped when it returns. Policy, metrics and audit as for any gateway
     /// tool.
+    #[allow(clippy::too_many_arguments)]
     pub async fn invoke_remote_tool(
         &self,
         execution_id: &str,
@@ -425,21 +433,37 @@ impl InvocationService {
         tool: &str,
         arguments: Value,
         credential: Option<SensitiveString>,
+        server_url: &str,
+        credential_headers: Vec<CredentialHeader>,
     ) -> Result<crate::application::RemoteCallAnswer, GatewayError> {
         let tool_name = format!("{server}.{tool}");
-        if !self.remote_mcp.is_registered(server) {
+        let server_url = server_url.trim();
+        let handed = !server_url.is_empty();
+        if handed && self.remote_mcp.is_registered(server) {
+            return Err(platform_server_name(server));
+        }
+        if !handed && !self.remote_mcp.is_registered(server) {
             return Err(GatewayError::refused(
                 RefusalCode::NotFound,
                 format!("Not found: tool '{tool_name}'."),
             ));
         }
-        let Some(credential) = credential else {
-            return Err(GatewayError::refused(
-                RefusalCode::CredentialBindingRequired,
-                format!(
-                    "This tool needs your own credential for '{server}', granted to this agent."
-                ),
-            ));
+        let headers = if handed {
+            credential_headers
+        } else {
+            Vec::new()
+        };
+        let bearer = match credential {
+            Some(credential) if !credential.expose().is_empty() => credential,
+            _ if handed && !headers.is_empty() => SensitiveString::new(String::new()),
+            _ => {
+                return Err(GatewayError::refused(
+                    RefusalCode::CredentialBindingRequired,
+                    format!(
+                        "This tool needs your own credential for '{server}', granted to this agent."
+                    ),
+                ));
+            }
         };
         let security_context = self
             .security_contexts
@@ -451,11 +475,17 @@ impl InvocationService {
         security_context.evaluate(&tool_name, &arguments)?;
 
         let started = Instant::now();
-        let result = self
-            .remote_mcp
-            .call_tool(server, &credential, tool, arguments)
-            .await;
-        drop(credential);
+        let result = if handed {
+            self.remote_mcp
+                .call_own_server(server, server_url, &bearer, &headers, tool, arguments)
+                .await
+        } else {
+            self.remote_mcp
+                .call_tool(server, &bearer, tool, arguments)
+                .await
+        };
+        drop(bearer);
+        drop(headers);
         let outcome = match &result {
             Ok(_) => "ok".to_string(),
             Err(GatewayError::Refused { code, .. }) => code.as_str().to_string(),
@@ -485,29 +515,78 @@ impl InvocationService {
 
     /// The tools of each bound remote MCP server, as each shows the holder
     /// of that server's credential (AEGIS ADR-132 G5). A server that is not
-    /// registered or fails to list is left out and logged.
+    /// registered or fails to list is left out and logged, except when the
+    /// request carries exactly one person's own server: that failure is the
+    /// answer (AEGIS ADR-137 R6).
     pub async fn list_remote_tools(
         &self,
-        bound: Vec<(String, SensitiveString)>,
-    ) -> Vec<RemoteTool> {
+        bound: Vec<RemoteBinding>,
+    ) -> Result<Vec<RemoteTool>, GatewayError> {
+        let surface_failure = bound.len() == 1 && !bound[0].server_url.trim().is_empty();
         let mut tools = Vec::new();
-        for (server, credential) in bound {
-            if !self.remote_mcp.is_registered(&server) {
-                tracing::warn!(server = %server, "a bound server is not registered here");
-                continue;
-            }
-            match self.remote_mcp.list_tools(&server, &credential).await {
+        for binding in bound {
+            let server_name = binding.server.clone();
+            match self.list_one_binding(binding).await {
                 Ok(listed) => tools.extend(listed),
+                Err(err) if surface_failure => return Err(err),
                 Err(err) => {
                     let code = match &err {
                         GatewayError::Refused { code, .. } => code.as_str(),
                         _ => "error",
                     };
-                    tracing::warn!(server = %server, code, "a bound server's tools could not be listed");
+                    tracing::warn!(
+                        server = %server_name,
+                        code,
+                        "a bound server's tools could not be listed"
+                    );
                 }
             }
         }
-        tools
+        Ok(tools)
+    }
+
+    async fn list_one_binding(
+        &self,
+        binding: RemoteBinding,
+    ) -> Result<Vec<RemoteTool>, GatewayError> {
+        let server_url = binding.server_url.trim();
+        if !server_url.is_empty() {
+            if self.remote_mcp.is_registered(&binding.server) {
+                return Err(platform_server_name(&binding.server));
+            }
+            let bearer = match binding.credential {
+                Some(credential) if !credential.expose().is_empty() => credential,
+                _ if !binding.headers.is_empty() => SensitiveString::new(String::new()),
+                _ => {
+                    return Err(GatewayError::refused(
+                        RefusalCode::CredentialBindingRequired,
+                        format!(
+                            "This tool needs your own credential for '{}', granted to this agent.",
+                            binding.server
+                        ),
+                    ));
+                }
+            };
+            let listed = self
+                .remote_mcp
+                .list_own_server(&binding.server, server_url, &bearer, &binding.headers)
+                .await;
+            drop(bearer);
+            return listed;
+        }
+        if !self.remote_mcp.is_registered(&binding.server) {
+            tracing::warn!(server = %binding.server, "a bound server is not registered here");
+            return Ok(Vec::new());
+        }
+        let Some(credential) = binding
+            .credential
+            .filter(|credential| !credential.expose().is_empty())
+        else {
+            return Ok(Vec::new());
+        };
+        self.remote_mcp
+            .list_tools(&binding.server, &credential)
+            .await
     }
 
     pub async fn find_workflow_by_id(
@@ -516,6 +595,15 @@ impl InvocationService {
     ) -> Result<Option<ToolWorkflow>, GatewayError> {
         self.workflow_engine.find_workflow_by_id(id).await
     }
+}
+
+fn platform_server_name(server: &str) -> GatewayError {
+    GatewayError::refused(
+        RefusalCode::InvalidArguments,
+        format!(
+            "'{server}' is a server of this platform; a person's own server cannot take its name."
+        ),
+    )
 }
 
 fn tool_pattern_matches(pattern: &str, tool_name: &str) -> bool {

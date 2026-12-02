@@ -45,6 +45,8 @@ struct Inner {
     sessions: HashSet<String>,
     next_session: u64,
     seen: Vec<Seen>,
+    /// Empty answers `2025-11-25`.
+    protocol_version: String,
 }
 
 #[derive(Clone, Default)]
@@ -59,6 +61,11 @@ impl Loopback {
             token.to_string(),
             tools.iter().map(|t| t.to_string()).collect(),
         );
+    }
+
+    /// Answer `version` as `protocolVersion` on `initialize`.
+    pub fn answer_protocol_version(&self, version: &str) {
+        self.inner.lock().unwrap().protocol_version = version.to_string();
     }
 
     /// Answer `grounding` as `_grounding` on `initialize` for `token`.
@@ -150,11 +157,19 @@ async fn handle(State(server): State<Loopback>, headers: HeaderMap, body: String
         inner.next_session += 1;
         let sid = format!("loopback-session-{}", inner.next_session);
         inner.sessions.insert(sid.clone());
+        let protocol_version = {
+            let version = inner.protocol_version.clone();
+            if version.is_empty() {
+                "2025-11-25".to_string()
+            } else {
+                version
+            }
+        };
         let mut body = json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "protocolVersion": "2025-11-25",
+                "protocolVersion": protocol_version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "loopback", "version": "0"},
             },

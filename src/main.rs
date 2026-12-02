@@ -839,6 +839,8 @@ mod grpc_tls_tests {
                 bound_servers: vec![proto::BoundServer {
                     server: "not-registered".to_string(),
                     credential: Some(credential()),
+                    server_url: String::new(),
+                    credential_headers: vec![],
                 }],
                 ..Default::default()
             }))
@@ -933,6 +935,8 @@ mod grpc_tls_tests {
             tool: tool.to_string(),
             arguments_json: r#"{"q":"hello"}"#.to_string(),
             credential,
+            server_url: String::new(),
+            credential_headers: vec![],
         }
     }
 
@@ -997,6 +1001,8 @@ mod grpc_tls_tests {
                 bound_servers: vec![proto::BoundServer {
                     server: "loop".to_string(),
                     credential: Some(marker_credential()),
+                    server_url: String::new(),
+                    credential_headers: vec![],
                 }],
             }))
             .await
@@ -1052,6 +1058,8 @@ mod grpc_tls_tests {
                 bound_servers: vec![proto::BoundServer {
                     server: "loop".to_string(),
                     credential: Some(marker_credential()),
+                    server_url: String::new(),
+                    credential_headers: vec![],
                 }],
                 ..Default::default()
             }))
@@ -1181,5 +1189,139 @@ mod grpc_tls_tests {
             null.result_json
         );
         let _ = std::fs::remove_dir_all(running.dir);
+    }
+}
+
+#[cfg(test)]
+mod own_server {
+    use super::*;
+    use crate::application::remote_mcp::tests::loopback::Loopback;
+    use crate::application::remote_mcp::transport::AddressPolicy;
+    use crate::application::RemoteBinding;
+    use crate::domain::{CredentialHeader, SensitiveString};
+    use crate::infrastructure::errors::RefusalCode;
+    use crate::infrastructure::test_tokens::gateway_config_trusting_test_keys;
+
+    fn code_of(err: &crate::infrastructure::errors::GatewayError) -> Option<RefusalCode> {
+        match err {
+            crate::infrastructure::errors::GatewayError::Refused { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+
+    async fn state_with(servers: Vec<domain::RemoteMcpServer>) -> (AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("gw-own-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let url = format!("sqlite://{}", dir.join("gateway.db").display());
+        let mut config = gateway_config_trusting_test_keys(&url);
+        config.mcp_servers = servers;
+        let (state, _jti) = build_state_dialling(config, AddressPolicy::LoopbackForTests)
+            .await
+            .expect("build state");
+        (state, dir)
+    }
+
+    #[tokio::test]
+    async fn one_own_server_list_failure_is_the_refusal_not_an_empty_list() {
+        let (state, dir) = state_with(Vec::new()).await;
+        let err = state
+            .invocation_service
+            .list_remote_tools(vec![RemoteBinding {
+                server: "mine".to_string(),
+                credential: Some(SensitiveString::new("token")),
+                server_url: "http://10.0.0.5/mcp".to_string(),
+                headers: vec![CredentialHeader {
+                    name: "X-Api-Key".to_string(),
+                    value: SensitiveString::new("header-secret"),
+                }],
+            }])
+            .await
+            .expect_err("the failure is the answer");
+        assert_eq!(code_of(&err), Some(RefusalCode::ServiceUnavailable));
+        assert!(
+            err.to_string().contains(
+                "Your server 'mine' at 10.0.0.5 cannot be reached from this platform: it is not https on port 443."
+            ),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("header-secret"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn any_other_listing_leaves_a_failure_out() {
+        let loopback = Loopback::default();
+        loopback.accept("tok", &["echo"]);
+        let url = loopback.start().await;
+        let server = domain::RemoteMcpServer::new("loop", &url, None).expect("server");
+        let (state, dir) = state_with(vec![server]).await;
+        let tools = state
+            .invocation_service
+            .list_remote_tools(vec![
+                RemoteBinding {
+                    server: "loop".to_string(),
+                    credential: Some(SensitiveString::new("tok")),
+                    server_url: String::new(),
+                    headers: Vec::new(),
+                },
+                RemoteBinding {
+                    server: "mine".to_string(),
+                    credential: Some(SensitiveString::new("tok")),
+                    server_url: "http://10.0.0.5/mcp".to_string(),
+                    headers: Vec::new(),
+                },
+            ])
+            .await
+            .expect("the other server's failure is left out");
+        let names: Vec<_> = tools.into_iter().map(|tool| tool.name).collect();
+        assert_eq!(names, vec!["loop.echo".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_audit_event_names_the_tool_and_not_the_url_or_headers() {
+        let (state, dir) = state_with(Vec::new()).await;
+        let err = state
+            .invocation_service
+            .invoke_remote_tool(
+                "exec-own",
+                &domain::ActingIdentity::default(),
+                "linear",
+                "issues",
+                serde_json::json!({}),
+                Some(SensitiveString::new("bearer-secret-marker")),
+                "https://10.0.0.5/mcp",
+                vec![CredentialHeader {
+                    name: "X-Api-Key".to_string(),
+                    value: SensitiveString::new("header-secret-marker"),
+                }],
+            )
+            .await
+            .expect_err("private address");
+        assert_eq!(code_of(&err), Some(RefusalCode::ServiceUnavailable));
+        assert!(
+            err.to_string().contains("it is not a public address"),
+            "{err}"
+        );
+        let pool =
+            sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.join("gateway.db").display()))
+                .await
+                .expect("audit db");
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT event_type, payload FROM gateway_events ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .expect("audit rows");
+        let audit = rows
+            .into_iter()
+            .map(|(kind, payload)| format!("{kind} {payload}\n"))
+            .collect::<String>();
+        assert!(audit.contains("RemoteToolInvoked"), "{audit}");
+        assert!(audit.contains("linear.issues"), "{audit}");
+        assert!(!audit.contains("10.0.0.5"), "{audit}");
+        assert!(!audit.contains("header-secret-marker"), "{audit}");
+        assert!(!audit.contains("bearer-secret-marker"), "{audit}");
+        assert!(!audit.contains("https://"), "{audit}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

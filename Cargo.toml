@@ -2,7 +2,7 @@
 name = "aegis-seal-gateway"
 version = "1.2.0-beta"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.94"
 authors = ["100monkeys AI, Inc."]
 license = "AGPL-3.0"
 repository = "https://github.com/100monkeys-ai/aegis-seal-gateway"
@@ -37,7 +37,12 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_norway = "0.9"
-sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite", "postgres", "chrono", "uuid", "json", "migrate"] }
+# 0.9 is the first release whose sqlite driver accepts libsqlite3-sys >=0.39
+# (RUSTSEC-2026-0459). 0.8.6 is the last 0.8 and pins ^0.30.1. The 0.9 `sqlite`
+# feature builds the bundled amalgamation, which at 0.40 is SQLite >=3.54, and
+# the runtime image does not install a system libsqlite3. runtime-tokio-rustls
+# was removed in 0.9.
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "chrono", "uuid", "json", "migrate"] }
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "signal", "process", "fs"] }
 tower = "0.5"

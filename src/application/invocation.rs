@@ -84,9 +84,8 @@ impl InvocationService {
         authenticated_identity_kind: IdentityKind,
     ) -> Result<Value, GatewayError> {
         let unsecured_claims: serde_json::Value = decode_unverified(&envelope.security_token)
-            .map_err(|e| {
+            .inspect_err(|_| {
                 record_attestation("malformed");
-                e
             })?;
         let execution_id = unsecured_claims
             .get("exec_id")
@@ -112,11 +111,11 @@ impl InvocationService {
             &self.config.seal_jwt_issuer,
             &self.config.seal_jwt_audience,
         )
-        .map_err(|e| {
+        .inspect_err(|e| {
             // Signature-related rejection emits a dedicated outcome label;
             // `aegis_seal_signature_failures_total` is incremented inside
             // `verify_and_extract` itself.
-            match &e {
+            match e {
                 GatewayError::Seal(msg)
                     if msg.contains("signature") || msg.contains("public key") =>
                 {
@@ -124,7 +123,6 @@ impl InvocationService {
                 }
                 _ => record_attestation("malformed"),
             }
-            e
         })?;
 
         // JTI is REQUIRED — absence indicates a forged/legacy token (SEAL spec §9.1).

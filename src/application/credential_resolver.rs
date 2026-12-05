@@ -588,7 +588,7 @@ mod tests {
             .await;
 
         match result {
-            Err(GatewayError::Refused { code, message }) => {
+            Err(GatewayError::Refused { code, message, .. }) => {
                 assert_eq!(code, RefusalCode::CredentialBindingRequired);
                 assert!(message.contains("example-provider"), "{message}");
             }

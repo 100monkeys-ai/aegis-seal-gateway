@@ -351,6 +351,49 @@ async fn a_rate_limited_listing_is_not_retried() {
     );
 }
 
+/// AEGIS ADR-137 R6 (own-servers-antifragile, 2026-12-05): a 429's wait is
+/// honoured however the server words it. `Retry-After` may be an HTTP date
+/// (RFC 9110 10.2.3), and a server that sends none may still say when its
+/// window resets in the `RateLimit` field (`t=<seconds>`) or
+/// `RateLimit-Reset`. Hugging Face rate-limited a listing on 2026-12-04
+/// 05:55:40Z and 2026-12-05 00:06:49Z with no wait relayed.
+async fn rate_limited_with(header: &str) -> GatewayError {
+    let (engine, _loopback, _front) = engine_behind(vec![Plan::Answer(raw_answer(
+        "429 Too Many Requests",
+        &[header, "content-type: text/plain"],
+        "slow down",
+    ))])
+    .await;
+    engine
+        .list_tools("loop", &SensitiveString::new(TOKEN))
+        .await
+        .unwrap_err()
+}
+
+#[tokio::test]
+async fn a_retry_after_given_as_a_date_is_relayed_in_seconds() {
+    let at = chrono::Utc::now() + chrono::Duration::seconds(90);
+    let header = format!("retry-after: {}", at.format("%a, %d %b %Y %H:%M:%S GMT"));
+    let err = rate_limited_with(&header).await;
+    assert_eq!(code_of(&err), Some(RefusalCode::RateLimitExceeded));
+    let text = err.to_string();
+    let seconds: u64 = text
+        .split("retry after ")
+        .nth(1)
+        .and_then(|rest| rest.split('s').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no wait in the refusal: {text}"));
+    assert!((85..=90).contains(&seconds), "{text}");
+}
+
+#[tokio::test]
+async fn a_ratelimit_field_reset_is_relayed_when_no_retry_after_is_sent() {
+    let err = rate_limited_with("ratelimit: \"api\";r=0;t=42").await;
+    assert!(err.to_string().contains("retry after 42s"), "{err}");
+    let err = rate_limited_with("ratelimit-reset: 13").await;
+    assert!(err.to_string().contains("retry after 13s"), "{err}");
+}
+
 #[tokio::test]
 async fn an_answer_whose_body_was_partly_read_is_not_retried() {
     let logs = CapturedLogs::default();

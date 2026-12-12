@@ -222,6 +222,72 @@ mod tests {
         (envelope, public_key_b64)
     }
 
+    /// The SEAL v1 vectors every implementation is tested against
+    /// (seal-protocol `test-vectors/canonical-json.json`, RFC section 7.3).
+    const VECTORS: &str = include_str!("../../tests/fixtures/seal-canonical-json.json");
+
+    fn vectors() -> Value {
+        serde_json::from_str(VECTORS).unwrap()
+    }
+
+    /// Each shared envelope's canonical message is the vector's (JCS, RFC
+    /// 8785), and the vector's signature verifies over it.
+    #[test]
+    fn each_shared_envelope_is_verified_over_its_vectors_bytes() {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let envelopes = &vectors()["envelopes"];
+        let key = base64::engine::general_purpose::STANDARD
+            .decode(envelopes["public_key_base64"].as_str().unwrap())
+            .unwrap();
+        let key = VerifyingKey::from_bytes(&key.try_into().unwrap()).unwrap();
+        for c in envelopes["cases"].as_array().unwrap() {
+            let payload: Value = serde_json::from_str(c["payload"].as_str().unwrap()).unwrap();
+            let at = DateTime::from_timestamp(c["timestamp_unix"].as_i64().unwrap(), 0).unwrap();
+            let message =
+                canonical_message(c["security_token"].as_str().unwrap(), &payload, at).unwrap();
+            assert_eq!(
+                std::str::from_utf8(&message).unwrap(),
+                c["canonical"].as_str().unwrap(),
+                "{}",
+                c["name"]
+            );
+            let signature = base64::engine::general_purpose::STANDARD
+                .decode(c["signature"].as_str().unwrap())
+                .unwrap();
+            key.verify(&message, &Signature::from_slice(&signature).unwrap())
+                .unwrap_or_else(|e| panic!("{}: {e}", c["name"]));
+        }
+    }
+
+    /// Wire order is not the canonical order: names are sorted at every
+    /// level, whatever order they arrived in.
+    #[test]
+    fn a_value_is_serialized_as_jcs_for_every_shared_vector() {
+        for v in vectors()["canonicalize"].as_array().unwrap() {
+            let value: Value = serde_json::from_str(v["input"].as_str().unwrap()).unwrap();
+            let bytes = canonicalize(&value).unwrap();
+            assert_eq!(
+                std::str::from_utf8(&bytes).unwrap(),
+                v["expected"].as_str().unwrap(),
+                "{}",
+                v["name"]
+            );
+        }
+    }
+
+    /// A payload outside I-JSON is refused, never rounded.
+    #[test]
+    fn a_payload_outside_ijson_is_refused() {
+        for r in vectors()["refuse_at_signing_and_verification"]
+            .as_array()
+            .unwrap()
+        {
+            let payload: Value = serde_json::from_str(r["payload"].as_str().unwrap()).unwrap();
+            let refused = canonical_message("t", &payload, Utc::now()).unwrap_err();
+            assert!(refused.to_string().contains("I-JSON"), "{}: {refused}", r["name"]);
+        }
+    }
+
     fn verify(security_token: String) -> Result<SealVerifiedCall, GatewayError> {
         let (envelope, public_key_b64) = signed_envelope(security_token);
         verify_and_extract(

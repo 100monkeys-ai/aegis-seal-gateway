@@ -67,6 +67,7 @@ fn register_descriptors() {
     metrics::counter!("aegis_seal_attestations_total", "outcome" => "ok").absolute(0);
     metrics::counter!("aegis_seal_signature_failures_total").absolute(0);
     metrics::gauge!("aegis_seal_sessions_active").set(0.0);
+    metrics::counter!("aegis_seal_sessions_purged_total").absolute(0);
 }
 
 /// Spawn a background task that polls the active SEAL session count from the
@@ -103,26 +104,52 @@ const SESSION_PURGE_EVERY: Duration = Duration::from_secs(300);
 /// Pause between batches of one purge.
 const SESSION_PURGE_PAUSE: Duration = Duration::from_millis(500);
 
-/// Spawn a background task that deletes sessions expired more than
-/// [`SESSION_PURGE_GRACE`] ago, every [`SESSION_PURGE_EVERY`], and logs how
-/// many it deleted. Nothing removed them before 2026-12-13.
+/// Spawn a background task that runs [`run_session_purge`] at once and then
+/// every [`SESSION_PURGE_EVERY`]. Nothing removed expired sessions before
+/// 2026-12-13.
 pub fn spawn_session_purge_task(repo: Arc<dyn SealSessionRepository>) {
     tokio::spawn(async move {
+        // `interval`'s first tick completes at once: the first purge runs as
+        // the gateway starts, not an interval later.
         let mut interval = tokio::time::interval(SESSION_PURGE_EVERY);
         loop {
             interval.tick().await;
-            let before = chrono::Utc::now() - SESSION_PURGE_GRACE;
-            match purge_expired_sessions(repo.as_ref(), before, SESSION_PURGE_PAUSE).await {
-                Ok(0) => {}
-                Ok(removed) => {
-                    tracing::info!(removed, "purged SEAL sessions expired before {before}");
-                }
-                Err(e) => {
-                    tracing::warn!("SEAL session purge failed: {e}");
-                }
-            }
+            let _ = run_session_purge(repo.as_ref(), chrono::Utc::now()).await;
         }
     });
+}
+
+/// One purge: deletes the sessions expired more than [`SESSION_PURGE_GRACE`]
+/// before `now`, adds them to `aegis_seal_sessions_purged_total`, and logs
+/// at INFO how many it deleted, none included. Every gateway on a database
+/// runs it, so most runs find nothing: the one that started first deletes
+/// the backlog, and a run that logged nothing would read as a purge that
+/// never ran (2026-12-13: node-1's gateway, started after the VM's, had
+/// nothing to delete and said nothing).
+pub async fn run_session_purge(
+    repo: &dyn SealSessionRepository,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, crate::infrastructure::errors::GatewayError> {
+    let before = now - SESSION_PURGE_GRACE;
+    match purge_expired_sessions(repo, before, SESSION_PURGE_PAUSE).await {
+        Ok(removed) => {
+            record_sessions_purged(removed);
+            tracing::info!(
+                removed,
+                "SEAL session purge: deleted {removed} sessions expired before {before}"
+            );
+            Ok(removed)
+        }
+        Err(e) => {
+            tracing::warn!("SEAL session purge failed: {e}");
+            Err(e)
+        }
+    }
+}
+
+/// Add `removed` to the `aegis_seal_sessions_purged_total` counter.
+pub fn record_sessions_purged(removed: u64) {
+    metrics::counter!("aegis_seal_sessions_purged_total").increment(removed);
 }
 
 /// Map a [`PolicyViolation`] to a stable, low-cardinality `violation_type` label
@@ -192,4 +219,136 @@ pub fn record_tool_invocation(
         "path" => path
     )
     .record(duration_secs);
+}
+
+#[cfg(test)]
+mod session_purge_tests {
+    use super::*;
+    use crate::domain::{SealSessionRecord, SealSessionStatus};
+    use crate::infrastructure::persistence::sqlite::SqliteStore;
+    use std::sync::Mutex;
+
+    async fn store_with(
+        expired: &[(&str, chrono::Duration)],
+    ) -> (Arc<SqliteStore>, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("aegis-seal-gateway-purge-{}", uuid::Uuid::new_v4()));
+        let url = format!("sqlite://{}", dir.join("gateway.db").display());
+        let store = Arc::new(SqliteStore::new(&url).await.expect("a store"));
+        for (id, ago) in expired {
+            SealSessionRepository::save(
+                store.as_ref(),
+                SealSessionRecord {
+                    execution_id: id.to_string(),
+                    agent_id: "agent".to_string(),
+                    security_context: "ctx".to_string(),
+                    public_key_b64: "AAAA".to_string(),
+                    security_token: "token".to_string(),
+                    session_status: SealSessionStatus::Active,
+                    expires_at: chrono::Utc::now() - *ago,
+                    allowed_tool_patterns: vec!["*".to_string()],
+                    tenant_id: None,
+                },
+            )
+            .await
+            .expect("save");
+        }
+        (store, dir)
+    }
+
+    /// **The purge task runs once as the gateway starts**, not an interval
+    /// (five minutes) later: a session expired long ago is gone within two
+    /// seconds of spawning it.
+    #[tokio::test]
+    async fn the_purge_task_runs_as_soon_as_it_is_spawned() {
+        let (store, dir) = store_with(&[("old", chrono::Duration::hours(3))]).await;
+        spawn_session_purge_task(store.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut gone = false;
+        while std::time::Instant::now() < deadline {
+            if store
+                .find_by_execution_id("old")
+                .await
+                .expect("find")
+                .is_none()
+            {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            gone,
+            "the purge task had not run two seconds after it was spawned"
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// **Every run logs at INFO how many it deleted, none included**, so a
+    /// gateway whose purge found nothing (another got there first) still
+    /// shows that it ran.
+    #[tokio::test]
+    async fn every_purge_logs_its_count_at_info_even_when_it_is_zero() {
+        let (store, dir) = store_with(&[("old", chrono::Duration::hours(3))]).await;
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let first = run_session_purge(store.as_ref(), chrono::Utc::now())
+            .await
+            .expect("first");
+        let second = run_session_purge(store.as_ref(), chrono::Utc::now())
+            .await
+            .expect("second");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!((first, second), (1, 0));
+        assert!(
+            logged.contains("INFO") && logged.contains("deleted 1 sessions"),
+            "{logged}"
+        );
+        assert!(
+            logged.contains("deleted 0 sessions"),
+            "a purge that found nothing logged nothing: {logged}"
+        );
+    }
+
+    /// **`aegis_seal_sessions_purged_total` counts the sessions purged**, so
+    /// the purge is visible in a scrape without the database's credential.
+    #[test]
+    fn the_purged_counter_adds_what_each_purge_deleted() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            record_sessions_purged(8_710);
+            record_sessions_purged(0);
+            record_sessions_purged(3);
+        });
+        let scraped = handle.render();
+        assert!(
+            scraped
+                .lines()
+                .any(|l| l.trim() == "aegis_seal_sessions_purged_total 8713"),
+            "{scraped}"
+        );
+    }
 }

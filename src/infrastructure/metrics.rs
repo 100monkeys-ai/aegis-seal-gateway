@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 
-use crate::domain::{PolicyViolation, SealSessionRepository};
+use crate::domain::{purge_expired_sessions, PolicyViolation, SealSessionRepository};
 
 /// Default bind address for the Prometheus scrape endpoint (loopback only).
 ///
@@ -74,18 +74,51 @@ fn register_descriptors() {
 ///
 /// Polling is used (instead of incrementing/decrementing on
 /// upsert/delete) so the gauge remains accurate across restarts, expirations,
-/// and direct database modifications.
+/// and direct database modifications. It asks for a count: until 2026-12-13 it
+/// read every Active row, expired ones included, to take their length, a
+/// full read of about 8,700 rows every 15 s on each production member.
 pub fn spawn_session_gauge_task(repo: Arc<dyn SealSessionRepository>) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         loop {
             interval.tick().await;
-            match repo.list_active_for_tenant(None).await {
-                Ok(sessions) => {
-                    metrics::gauge!("aegis_seal_sessions_active").set(sessions.len() as f64);
+            match repo.count_active(chrono::Utc::now()).await {
+                Ok(active) => {
+                    metrics::gauge!("aegis_seal_sessions_active").set(active as f64);
                 }
                 Err(e) => {
                     tracing::warn!("active session gauge refresh failed: {e}");
+                }
+            }
+        }
+    });
+}
+
+/// Hold an expired session this long before purging it, so
+/// `GET /v1/seal/sessions/{execution_id}` still shows a session that has just
+/// expired. Invocation refuses it from its expiry on either way.
+pub const SESSION_PURGE_GRACE: chrono::Duration = chrono::Duration::hours(1);
+/// How often the purge runs.
+const SESSION_PURGE_EVERY: Duration = Duration::from_secs(300);
+/// Pause between batches of one purge.
+const SESSION_PURGE_PAUSE: Duration = Duration::from_millis(500);
+
+/// Spawn a background task that deletes sessions expired more than
+/// [`SESSION_PURGE_GRACE`] ago, every [`SESSION_PURGE_EVERY`], and logs how
+/// many it deleted. Nothing removed them before 2026-12-13.
+pub fn spawn_session_purge_task(repo: Arc<dyn SealSessionRepository>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(SESSION_PURGE_EVERY);
+        loop {
+            interval.tick().await;
+            let before = chrono::Utc::now() - SESSION_PURGE_GRACE;
+            match purge_expired_sessions(repo.as_ref(), before, SESSION_PURGE_PAUSE).await {
+                Ok(0) => {}
+                Ok(removed) => {
+                    tracing::info!(removed, "purged SEAL sessions expired before {before}");
+                }
+                Err(e) => {
+                    tracing::warn!("SEAL session purge failed: {e}");
                 }
             }
         }

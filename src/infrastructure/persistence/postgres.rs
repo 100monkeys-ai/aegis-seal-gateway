@@ -465,7 +465,7 @@ impl SealSessionRepository for PostgresStore {
         let now = session_expiry_text(Utc::now());
         let rows = if let Some(tid) = tenant_id {
             sqlx::query(
-                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND $2::text IS NOT NULL AND (tenant_id=$1 OR tenant_id IS NULL)",
+                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at COLLATE \"C\" > $2 AND (tenant_id=$1 OR tenant_id IS NULL)",
             )
             .bind(tid)
             .bind(now)
@@ -473,7 +473,7 @@ impl SealSessionRepository for PostgresStore {
             .await?
         } else {
             sqlx::query(
-                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND $1::text IS NOT NULL",
+                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at COLLATE \"C\" > $1",
             )
             .bind(now)
             .fetch_all(&self.pool)
@@ -494,7 +494,7 @@ impl SealSessionRepository for PostgresStore {
 
     async fn count_active(&self, now: chrono::DateTime<Utc>) -> Result<u64, GatewayError> {
         let count: i64 = sqlx::query(
-            "SELECT COUNT(*) FROM seal_sessions WHERE session_status='\"Active\"' AND $1::text IS NOT NULL",
+            "SELECT COUNT(*) FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at COLLATE \"C\" > $1",
         )
         .bind(session_expiry_text(now))
         .fetch_one(&self.pool)
@@ -505,11 +505,19 @@ impl SealSessionRepository for PostgresStore {
 
     async fn purge_expired_batch(
         &self,
-        _before: chrono::DateTime<Utc>,
-        _limit: u32,
+        before: chrono::DateTime<Utc>,
+        limit: u32,
     ) -> Result<u64, GatewayError> {
-        // Main's behaviour: nothing removes a session.
-        Ok(0)
+        let result = sqlx::query(
+            "DELETE FROM seal_sessions WHERE execution_id IN (\
+                 SELECT execution_id FROM seal_sessions WHERE expires_at COLLATE \"C\" < $1 LIMIT $2\
+             )",
+        )
+        .bind(session_expiry_text(before))
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 }
 

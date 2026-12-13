@@ -24,7 +24,7 @@ use domain::{
 use infrastructure::auth::{inject_seal_tenant_context, require_operator};
 use infrastructure::config::GatewayConfig;
 use infrastructure::http_client::HttpClient;
-use infrastructure::metrics::{init_metrics, spawn_session_gauge_task};
+use infrastructure::metrics::{init_metrics, spawn_session_gauge_task, spawn_session_purge_task};
 use infrastructure::persistence::postgres::PostgresStore;
 use infrastructure::persistence::sqlite::SqliteStore;
 use infrastructure::persistence::EventStore;
@@ -81,6 +81,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Periodic refresh of the active SEAL session gauge.
     spawn_session_gauge_task(seal_sessions.clone());
+    // Periodic purge of sessions long expired.
+    spawn_session_purge_task(seal_sessions.clone());
 
     // Periodic JTI cleanup — purge expired entries every 30 seconds.
     {

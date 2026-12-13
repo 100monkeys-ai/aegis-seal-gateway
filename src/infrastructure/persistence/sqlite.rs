@@ -423,7 +423,7 @@ impl SealSessionRepository for SqliteStore {
         let now = session_expiry_text(Utc::now());
         let rows = if let Some(tid) = tenant_id {
             sqlx::query(
-                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND ? IS NOT NULL AND (tenant_id=? OR tenant_id IS NULL)",
+                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at > ? AND (tenant_id=? OR tenant_id IS NULL)",
             )
             .bind(now)
             .bind(tid)
@@ -431,7 +431,7 @@ impl SealSessionRepository for SqliteStore {
             .await?
         } else {
             sqlx::query(
-                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND ? IS NOT NULL",
+                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at > ?",
             )
             .bind(now)
             .fetch_all(&self.pool)
@@ -452,7 +452,7 @@ impl SealSessionRepository for SqliteStore {
 
     async fn count_active(&self, now: chrono::DateTime<Utc>) -> Result<u64, GatewayError> {
         let count: i64 = sqlx::query(
-            "SELECT COUNT(*) FROM seal_sessions WHERE session_status='\"Active\"' AND ? IS NOT NULL",
+            "SELECT COUNT(*) FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at > ?",
         )
         .bind(session_expiry_text(now))
         .fetch_one(&self.pool)
@@ -463,11 +463,19 @@ impl SealSessionRepository for SqliteStore {
 
     async fn purge_expired_batch(
         &self,
-        _before: chrono::DateTime<Utc>,
-        _limit: u32,
+        before: chrono::DateTime<Utc>,
+        limit: u32,
     ) -> Result<u64, GatewayError> {
-        // Main's behaviour: nothing removes a session.
-        Ok(0)
+        let result = sqlx::query(
+            "DELETE FROM seal_sessions WHERE execution_id IN (\
+                 SELECT execution_id FROM seal_sessions WHERE expires_at < ? LIMIT ?\
+             )",
+        )
+        .bind(session_expiry_text(before))
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 }
 

@@ -6,6 +6,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::Row;
 use uuid::Uuid;
 
+use crate::domain::session_expiry_text;
 use crate::domain::{
     ApiSpec, ApiSpecId, ApiSpecRepository, ApiSpecSummary, EphemeralCliTool,
     EphemeralCliToolRepository, EphemeralCliToolSummary, JtiRepository, SealSessionRecord,
@@ -435,7 +436,7 @@ impl SealSessionRepository for PostgresStore {
         .bind(session.public_key_b64)
         .bind(session.security_token)
         .bind(serde_json::to_string(&session.session_status)?)
-        .bind(session.expires_at.to_rfc3339())
+        .bind(session_expiry_text(session.expires_at))
         .bind(serde_json::to_string(&session.allowed_tool_patterns)?)
         .bind(session.tenant_id)
         .execute(&self.pool)
@@ -461,17 +462,20 @@ impl SealSessionRepository for PostgresStore {
         &self,
         tenant_id: Option<&str>,
     ) -> Result<Vec<SealSessionRecord>, GatewayError> {
+        let now = session_expiry_text(Utc::now());
         let rows = if let Some(tid) = tenant_id {
             sqlx::query(
-                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND (tenant_id=$1 OR tenant_id IS NULL)",
+                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND $2::text IS NOT NULL AND (tenant_id=$1 OR tenant_id IS NULL)",
             )
             .bind(tid)
+            .bind(now)
             .fetch_all(&self.pool)
             .await?
         } else {
             sqlx::query(
-                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"'",
+                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND $1::text IS NOT NULL",
             )
+            .bind(now)
             .fetch_all(&self.pool)
             .await?
         };
@@ -486,6 +490,26 @@ impl SealSessionRepository for PostgresStore {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn count_active(&self, now: chrono::DateTime<Utc>) -> Result<u64, GatewayError> {
+        let count: i64 = sqlx::query(
+            "SELECT COUNT(*) FROM seal_sessions WHERE session_status='\"Active\"' AND $1::text IS NOT NULL",
+        )
+        .bind(session_expiry_text(now))
+        .fetch_one(&self.pool)
+        .await?
+        .try_get(0)?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    async fn purge_expired_batch(
+        &self,
+        _before: chrono::DateTime<Utc>,
+        _limit: u32,
+    ) -> Result<u64, GatewayError> {
+        // Main's behaviour: nothing removes a session.
+        Ok(0)
     }
 }
 
@@ -749,5 +773,199 @@ mod tests {
         eprintln!(
             "cleanup drained 100k rows in {cleanup_elapsed:?}; concurrent acquire returned in {acquire_elapsed:?}"
         );
+    }
+
+    // -------------------------------------------------------------------
+    // seal_sessions: what counts as active, and the purge of expired rows.
+    // -------------------------------------------------------------------
+
+    use crate::domain::{purge_expired_sessions, SealSessionRecord, SealSessionStatus};
+
+    fn session(
+        id: &str,
+        status: SealSessionStatus,
+        expires_at: chrono::DateTime<Utc>,
+    ) -> SealSessionRecord {
+        SealSessionRecord {
+            execution_id: id.to_string(),
+            agent_id: "agent".to_string(),
+            security_context: "aegis-system-default".to_string(),
+            public_key_b64: "AAAA".to_string(),
+            security_token: "token".to_string(),
+            session_status: status,
+            expires_at,
+            allowed_tool_patterns: vec!["*".to_string()],
+            tenant_id: None,
+        }
+    }
+
+    /// `n` Active sessions expired at `expires_at`, ids `<prefix>-1..n`, in one
+    /// statement and in the text form `save` writes.
+    async fn seed_sessions(
+        pool: &sqlx::PgPool,
+        prefix: &str,
+        n: i32,
+        expires_at: chrono::DateTime<Utc>,
+    ) {
+        sqlx::query(
+            "INSERT INTO seal_sessions (execution_id, agent_id, security_context, public_key_b64, security_token, session_status, expires_at, allowed_tool_patterns) \
+             SELECT $1 || '-' || g::text, 'agent', 'ctx', 'AAAA', 'token', '\"Active\"', $2, '[\"*\"]' FROM generate_series(1, $3) AS g",
+        )
+        .bind(prefix)
+        .bind(session_expiry_text(expires_at))
+        .bind(n)
+        .execute(pool)
+        .await
+        .expect("seeding sessions failed");
+    }
+
+    async fn session_ids(pool: &sqlx::PgPool) -> Vec<String> {
+        sqlx::query("SELECT execution_id FROM seal_sessions ORDER BY execution_id")
+            .fetch_all(pool)
+            .await
+            .expect("listing sessions failed")
+            .into_iter()
+            .map(|row| row.get::<String, _>(0))
+            .collect()
+    }
+
+    /// **Active means status Active and not yet expired**, for the gauge's
+    /// count and for the operator's list alike. Until 2026-12-13 both took
+    /// every row with status Active, so a session expired days ago still
+    /// counted.
+    ///
+    /// **The mutant:** either query without its expiry condition.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn only_unexpired_active_sessions_are_active(pool: sqlx::PgPool) {
+        let store = PostgresStore::from_pool(pool);
+        let now = Utc::now();
+        let hour = chrono::Duration::hours(1);
+        SealSessionRepository::save(
+            &store,
+            session("live", SealSessionStatus::Active, now + hour),
+        )
+        .await
+        .unwrap();
+        SealSessionRepository::save(
+            &store,
+            session("expired", SealSessionStatus::Active, now - hour),
+        )
+        .await
+        .unwrap();
+        SealSessionRepository::save(
+            &store,
+            session("revoked", SealSessionStatus::Revoked, now + hour),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            store.count_active(now).await.unwrap(),
+            1,
+            "the gauge's count"
+        );
+        let listed: Vec<String> = store
+            .list_active_for_tenant(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.execution_id)
+            .collect();
+        assert_eq!(listed, vec!["live".to_string()], "the operator's list");
+    }
+
+    /// **The purge deletes exactly the sessions expired before the cutoff,
+    /// whatever their status, and leaves the rest.** More than one batch is
+    /// expired, and two values straddle the cutoff by less than a second with
+    /// fractions of different lengths: a text comparison in the database's
+    /// own collation rather than byte order would misplace them.
+    ///
+    /// **The mutant:** a purge that stops after one batch, or compares in a
+    /// collation that ignores punctuation.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn the_purge_deletes_only_what_expired_before_the_cutoff(pool: sqlx::PgPool) {
+        let store = PostgresStore::from_pool(pool.clone());
+        let cutoff = chrono::DateTime::parse_from_rfc3339("2026-12-13T09:00:00.500+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        seed_sessions(&pool, "old", 2_500, cutoff - chrono::Duration::days(3)).await;
+        SealSessionRepository::save(
+            &store,
+            session(
+                "just-before",
+                SealSessionStatus::Revoked,
+                cutoff - chrono::Duration::milliseconds(500),
+            ),
+        )
+        .await
+        .unwrap();
+        SealSessionRepository::save(
+            &store,
+            session(
+                "just-after",
+                SealSessionStatus::Active,
+                cutoff + chrono::Duration::microseconds(1),
+            ),
+        )
+        .await
+        .unwrap();
+        SealSessionRepository::save(
+            &store,
+            session(
+                "live",
+                SealSessionStatus::Active,
+                Utc::now() + chrono::Duration::hours(1),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let removed = purge_expired_sessions(&store, cutoff, StdDuration::ZERO)
+            .await
+            .unwrap();
+
+        assert_eq!(removed, 2_501, "rows the purge reports");
+        assert_eq!(
+            session_ids(&pool).await,
+            vec!["just-after".to_string(), "live".to_string()]
+        );
+    }
+
+    /// **Every member runs the purge against the one database at once; each
+    /// expired row is deleted exactly once, and no purge fails.**
+    ///
+    /// **The mutant:** a purge that errors or double-counts when another
+    /// removed its batch first.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn three_concurrent_purges_delete_each_row_once(pool: sqlx::PgPool) {
+        let expired = Utc::now() - chrono::Duration::days(1);
+        seed_sessions(&pool, "old", 6_000, expired).await;
+        let live = Utc::now() + chrono::Duration::hours(1);
+        SealSessionRepository::save(
+            &PostgresStore::from_pool(pool.clone()),
+            session("live", SealSessionStatus::Active, live),
+        )
+        .await
+        .unwrap();
+
+        let cutoff = Utc::now() - chrono::Duration::hours(1);
+        let purges: Vec<_> = (0..3)
+            .map(|_| {
+                let store = PostgresStore::from_pool(pool.clone());
+                tokio::spawn(async move {
+                    purge_expired_sessions(&store, cutoff, StdDuration::from_millis(5)).await
+                })
+            })
+            .collect();
+        let mut total = 0u64;
+        for purge in purges {
+            total += purge
+                .await
+                .expect("a purge panicked")
+                .expect("a purge failed");
+        }
+
+        assert_eq!(total, 6_000, "rows the three purges report together");
+        assert_eq!(session_ids(&pool).await, vec!["live".to_string()]);
     }
 }

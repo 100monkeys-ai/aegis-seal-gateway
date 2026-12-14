@@ -442,3 +442,23 @@ impl OperatorCaller {
         Some(format!("Bearer {}", sign_rs256(trusted_key(), &claims)))
     }
 }
+
+/// The `Authorization` header value of an operator token bound to `tenant`:
+/// the orchestrator's token, carrying a `tenant_id` claim when `tenant` is
+/// given. The operator plane scopes what such a caller sees to that tenant.
+pub fn operator_authorization_for_tenant(tenant: Option<&str>) -> String {
+    let mut claims = serde_json::json!({
+        "iss": TRUSTED_ISSUER,
+        "aud": ACCEPTED_AUDIENCE,
+        "exp": now() + 3600,
+        "iat": now(),
+        "sub": "service-account-user-id",
+        "azp": "aegis-orchestrator",
+        "preferred_username": "service-account-aegis-orchestrator",
+        "aegis_role": "aegis:operator",
+    });
+    if let Some(tenant) = tenant {
+        claims["tenant_id"] = serde_json::json!(tenant);
+    }
+    format!("Bearer {}", sign_rs256(trusted_key(), &claims))
+}

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::domain::{
     ApiSpec, ApiSpecId, Capability, CredentialResolutionPath, EphemeralCliTool, GatewayEvent,
-    SealSessionRecord, SecurityContext, ToolWorkflow, WorkflowId,
+    SealSessionRecord, SealSessionView, SecurityContext, ToolWorkflow, WorkflowId,
 };
 use crate::infrastructure::auth::TenantContext;
 use crate::infrastructure::errors::{classify_seal_error, GatewayError, SealErrorResponse};
@@ -586,7 +586,24 @@ pub async fn list_seal_sessions(
         .list_active_for_tenant(tenant.tenant_id.as_deref())
         .await
         .map_err(error_response)?;
+    let sessions: Vec<SealSessionView> = sessions.into_iter().map(SealSessionView::from).collect();
     Ok(Json(json!(sessions)))
+}
+
+/// The session `execution_id` names, if the caller may see it: by the list's
+/// rule, its tenant's sessions and the system's. Another tenant's session is
+/// answered as an absent one, so an id reveals nothing across tenants.
+async fn visible_session(
+    state: &AppState,
+    tenant: &TenantContext,
+    execution_id: &str,
+) -> Result<Option<SealSessionRecord>, (StatusCode, Json<Value>)> {
+    let session = state
+        .seal_sessions
+        .find_by_execution_id(execution_id)
+        .await
+        .map_err(error_response)?;
+    Ok(session.filter(|s| s.visible_to(tenant.tenant_id.as_deref())))
 }
 
 #[utoipa::path(
@@ -603,15 +620,11 @@ pub async fn list_seal_sessions(
 )]
 pub async fn get_seal_session(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Path(execution_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let session = state
-        .seal_sessions
-        .find_by_execution_id(&execution_id)
-        .await
-        .map_err(error_response)?;
-    match session {
-        Some(s) => Ok(Json(json!(s))),
+    match visible_session(&state, &tenant, &execution_id).await? {
+        Some(s) => Ok(Json(json!(SealSessionView::from(s)))),
         None => Err(error_response(GatewayError::NotFound(
             "session not found".to_string(),
         ))),
@@ -632,8 +645,17 @@ pub async fn get_seal_session(
 )]
 pub async fn delete_seal_session(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Path(execution_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if visible_session(&state, &tenant, &execution_id)
+        .await?
+        .is_none()
+    {
+        return Err(error_response(GatewayError::NotFound(
+            "session not found".to_string(),
+        )));
+    }
     let revoked = state
         .seal_sessions
         .delete_by_execution_id(&execution_id)

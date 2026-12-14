@@ -2,6 +2,8 @@ mod application;
 mod domain;
 mod infrastructure;
 mod presentation;
+#[cfg(test)]
+mod tenant_scope_tests;
 
 use chrono::{Duration, Utc};
 use std::sync::Arc;

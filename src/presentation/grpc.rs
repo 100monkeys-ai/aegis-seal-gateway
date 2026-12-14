@@ -9,6 +9,7 @@ use crate::infrastructure::errors::{
     GatewayError, RefusalCode, REFUSAL_CODE_METADATA, RETRY_AFTER_METADATA,
 };
 use crate::presentation::state::AppState;
+use crate::presentation::tenant_scope::{change, ensure_workflow_spec, reach, read};
 
 pub mod proto {
     tonic::include_proto!("aegis.seal_gateway.v1");
@@ -138,7 +139,8 @@ impl proto::tool_workflow_service_server::ToolWorkflowService for GatewayGrpcSer
         &self,
         request: Request<proto::CreateWorkflowRequest>,
     ) -> Result<Response<proto::CreateWorkflowResponse>, Status> {
-        self.require_operator_metadata(request.metadata()).await?;
+        let (tenant_id, _identity_kind) =
+            self.require_operator_metadata(request.metadata()).await?;
         let workflow = request
             .into_inner()
             .workflow
@@ -153,11 +155,11 @@ impl proto::tool_workflow_service_server::ToolWorkflowService for GatewayGrpcSer
             .map_err(invalid)?;
         let schema: Value = serde_json::from_str(&workflow.input_schema_json)
             .map_err(|e| Status::invalid_argument(format!("invalid input_schema_json: {e}")))?;
-        ensure_operations_exist(&self.state, api_spec_id, &steps)
+        ensure_workflow_spec(&self.state, tenant_id.as_deref(), api_spec_id, &steps)
             .await
             .map_err(invalid)?;
 
-        let wf = ToolWorkflow::new(
+        let mut wf = ToolWorkflow::new(
             workflow.name,
             workflow.description,
             schema,
@@ -165,6 +167,8 @@ impl proto::tool_workflow_service_server::ToolWorkflowService for GatewayGrpcSer
             steps,
         )
         .map_err(invalid)?;
+        // The workflow is the caller's tenant's, as one registered over HTTP is.
+        wf.tenant_id = tenant_id;
         let id = wf.id.0.to_string();
         self.state.workflows.save(wf).await.map_err(internal)?;
 
@@ -177,15 +181,18 @@ impl proto::tool_workflow_service_server::ToolWorkflowService for GatewayGrpcSer
         &self,
         request: Request<proto::GetWorkflowRequest>,
     ) -> Result<Response<proto::GetWorkflowResponse>, Status> {
-        self.require_operator_metadata(request.metadata()).await?;
+        let (tenant_id, _identity_kind) =
+            self.require_operator_metadata(request.metadata()).await?;
         let id = parse_uuid_wrapped(&request.into_inner().workflow_id).map_err(invalid)?;
-        let workflow = self
+        let found = self
             .state
             .invocation_service
             .find_workflow_by_id(crate::domain::WorkflowId(id.0))
             .await
-            .map_err(internal)?
-            .ok_or_else(|| Status::not_found("workflow not found"))?;
+            .map_err(internal)?;
+        let caller = tenant_id.as_deref();
+        let workflow = read(found, |w| reach(caller, w.tenant_id.as_deref()), "workflow")
+            .map_err(scope_status)?;
 
         Ok(Response::new(proto::GetWorkflowResponse {
             workflow: Some(to_proto_workflow(&workflow)),
@@ -219,13 +226,24 @@ impl proto::tool_workflow_service_server::ToolWorkflowService for GatewayGrpcSer
         &self,
         request: Request<proto::UpdateWorkflowRequest>,
     ) -> Result<Response<proto::UpdateWorkflowResponse>, Status> {
-        self.require_operator_metadata(request.metadata()).await?;
+        let (tenant_id, _identity_kind) =
+            self.require_operator_metadata(request.metadata()).await?;
         let workflow = request
             .into_inner()
             .workflow
             .ok_or_else(|| Status::invalid_argument("workflow is required"))?;
 
         let workflow_id = parse_uuid(&workflow.id).map_err(invalid)?;
+        // Only the caller's own workflow is replaced, and it stays the caller's.
+        let caller = tenant_id.as_deref();
+        let found = self
+            .state
+            .workflows
+            .find_by_id(crate::domain::WorkflowId(workflow_id))
+            .await
+            .map_err(internal)?;
+        let existing = change(found, |w| reach(caller, w.tenant_id.as_deref()), "workflow")
+            .map_err(scope_status)?;
         let api_spec_id = parse_uuid_wrapped(&workflow.api_spec_id).map_err(invalid)?;
         let steps = workflow
             .steps
@@ -235,7 +253,7 @@ impl proto::tool_workflow_service_server::ToolWorkflowService for GatewayGrpcSer
             .map_err(invalid)?;
         let schema: Value = serde_json::from_str(&workflow.input_schema_json)
             .map_err(|e| Status::invalid_argument(format!("invalid input_schema_json: {e}")))?;
-        ensure_operations_exist(&self.state, api_spec_id, &steps)
+        ensure_workflow_spec(&self.state, caller, api_spec_id, &steps)
             .await
             .map_err(invalid)?;
 
@@ -248,6 +266,7 @@ impl proto::tool_workflow_service_server::ToolWorkflowService for GatewayGrpcSer
         )
         .map_err(invalid)?;
         wf.id = crate::domain::WorkflowId(workflow_id);
+        wf.tenant_id = existing.tenant_id;
 
         self.state.workflows.save(wf).await.map_err(internal)?;
 
@@ -260,8 +279,18 @@ impl proto::tool_workflow_service_server::ToolWorkflowService for GatewayGrpcSer
         &self,
         request: Request<proto::DeleteWorkflowRequest>,
     ) -> Result<Response<proto::DeleteWorkflowResponse>, Status> {
-        self.require_operator_metadata(request.metadata()).await?;
+        let (tenant_id, _identity_kind) =
+            self.require_operator_metadata(request.metadata()).await?;
         let id = parse_uuid(&request.into_inner().workflow_id).map_err(invalid)?;
+        let caller = tenant_id.as_deref();
+        let found = self
+            .state
+            .workflows
+            .find_by_id(crate::domain::WorkflowId(id))
+            .await
+            .map_err(internal)?;
+        change(found, |w| reach(caller, w.tenant_id.as_deref()), "workflow")
+            .map_err(scope_status)?;
         self.state
             .workflows
             .delete(crate::domain::WorkflowId(id))
@@ -668,27 +697,15 @@ fn parse_uuid_wrapped(
     Ok(crate::domain::ApiSpecId(parse_uuid(input)?))
 }
 
-async fn ensure_operations_exist(
-    state: &AppState,
-    api_spec_id: crate::domain::ApiSpecId,
-    steps: &[WorkflowStep],
-) -> Result<(), crate::infrastructure::errors::GatewayError> {
-    let spec = state.specs.find_by_id(api_spec_id).await?.ok_or_else(|| {
-        crate::infrastructure::errors::GatewayError::Validation(
-            "api_spec_id does not reference a registered ApiSpec".to_string(),
-        )
-    })?;
-    for step in steps {
-        if !spec.operations.contains_key(&step.operation_id) {
-            return Err(crate::infrastructure::errors::GatewayError::Validation(
-                format!(
-                    "workflow step '{}' references unknown operation_id '{}'",
-                    step.name, step.operation_id
-                ),
-            ));
-        }
+/// A tenant-scope refusal as its gRPC status: not found, permission denied,
+/// or (a name another tenant holds) already exists.
+fn scope_status(err: crate::infrastructure::errors::GatewayError) -> Status {
+    match err {
+        GatewayError::NotFound(msg) => Status::not_found(msg),
+        GatewayError::Forbidden => Status::permission_denied("forbidden"),
+        GatewayError::Conflict(msg) => Status::already_exists(msg),
+        other => internal(other),
     }
-    Ok(())
 }
 
 fn invalid(err: crate::infrastructure::errors::GatewayError) -> Status {

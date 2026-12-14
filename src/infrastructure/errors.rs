@@ -143,6 +143,10 @@ pub enum GatewayError {
     Unauthorized,
     #[error("forbidden")]
     Forbidden,
+    /// A name or id another tenant already holds (AEGIS seal-gateway tenant
+    /// scope): creating under it is refused, never an overwrite.
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("database error: {0}")]
     Database(String),
     #[error("database pool acquire timeout")]

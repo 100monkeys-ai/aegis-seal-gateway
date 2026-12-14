@@ -376,16 +376,21 @@ fn build_http_router(state: AppState) -> Router {
     responses(
         (status = 200, description = "Workflow updated"),
         (status = 400, description = "Validation error"),
+        (status = 403, description = "A global workflow, to a tenant's operator"),
+        (status = 404, description = "Not found, or another tenant's"),
         (status = 401, description = "Unauthorized"),
     ),
     security(("bearer_jwt" = [])),
 )]
 async fn update_workflow(
     axum::extract::State(state): axum::extract::State<AppState>,
+    axum::Extension(tenant): axum::Extension<infrastructure::auth::TenantContext>,
     axum::extract::Path(id): axum::extract::Path<String>,
     axum::Json(req): axum::Json<RegisterWorkflowRequest>,
 ) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, axum::Json<serde_json::Value>)>
 {
+    use presentation::tenant_scope::{change, ensure_workflow_spec, reach};
+
     let workflow_id = uuid::Uuid::parse_str(&id)
         .map(crate::domain::WorkflowId)
         .map_err(|e| {
@@ -394,6 +399,17 @@ async fn update_workflow(
             ))
         })?;
 
+    // Only the caller's own workflow is replaced, and it stays the caller's:
+    // another tenant's answers 404, a global one to a tenant 403.
+    let caller = tenant.tenant_id.as_deref();
+    let found = state
+        .workflows
+        .find_by_id(workflow_id)
+        .await
+        .map_err(error_response)?;
+    let existing = change(found, |w| reach(caller, w.tenant_id.as_deref()), "workflow")
+        .map_err(error_response)?;
+
     let api_spec_id = uuid::Uuid::parse_str(&req.api_spec_id)
         .map(crate::domain::ApiSpecId)
         .map_err(|e| {
@@ -401,6 +417,9 @@ async fn update_workflow(
                 format!("invalid api spec id: {e}"),
             ))
         })?;
+    ensure_workflow_spec(&state, caller, api_spec_id, &req.steps)
+        .await
+        .map_err(error_response)?;
 
     let mut workflow = crate::domain::ToolWorkflow::new(
         req.name,
@@ -410,27 +429,8 @@ async fn update_workflow(
         req.steps,
     )
     .map_err(error_response)?;
-    let spec = state
-        .specs
-        .find_by_id(api_spec_id)
-        .await
-        .map_err(error_response)?
-        .ok_or_else(|| {
-            error_response(crate::infrastructure::errors::GatewayError::Validation(
-                "api_spec_id does not reference a registered ApiSpec".to_string(),
-            ))
-        })?;
-    for step in &workflow.steps {
-        if !spec.operations.contains_key(&step.operation_id) {
-            return Err(error_response(
-                crate::infrastructure::errors::GatewayError::Validation(format!(
-                    "workflow step '{}' references unknown operation_id '{}'",
-                    step.name, step.operation_id
-                )),
-            ));
-        }
-    }
     workflow.id = workflow_id;
+    workflow.tenant_id = existing.tenant_id;
 
     state
         .workflows

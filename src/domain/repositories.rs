@@ -136,7 +136,10 @@ pub trait JtiRepository: Send + Sync {
     async fn cleanup_expired(&self) -> Result<u64, GatewayError>;
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// A SEAL session as the gateway stores it, its bearer `security_token`
+/// included. Not `Serialize`: no response may carry the token, so a session
+/// leaves the gateway only as a [`SealSessionView`].
+#[derive(Debug, Clone)]
 pub struct SealSessionRecord {
     pub execution_id: String,
     pub agent_id: String,
@@ -148,6 +151,47 @@ pub struct SealSessionRecord {
     pub allowed_tool_patterns: Vec<String>,
     /// Tenant slug that owns this session. `None` = system/internal session.
     pub tenant_id: Option<String>,
+}
+
+impl SealSessionRecord {
+    /// Whether an operator bound to `tenant` may see this session: by the
+    /// list's own rule, its tenant's sessions and the system's (no tenant).
+    /// An operator bound to no tenant sees every session.
+    pub fn visible_to(&self, tenant: Option<&str>) -> bool {
+        match (tenant, self.tenant_id.as_deref()) {
+            (None, _) | (_, None) => true,
+            (Some(caller), Some(owner)) => caller == owner,
+        }
+    }
+}
+
+/// A SEAL session as the operator plane answers it: the record without its
+/// `security_token`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SealSessionView {
+    pub execution_id: String,
+    pub agent_id: String,
+    pub security_context: String,
+    pub public_key_b64: String,
+    pub session_status: SealSessionStatus,
+    pub expires_at: DateTime<Utc>,
+    pub allowed_tool_patterns: Vec<String>,
+    pub tenant_id: Option<String>,
+}
+
+impl From<SealSessionRecord> for SealSessionView {
+    fn from(record: SealSessionRecord) -> Self {
+        Self {
+            execution_id: record.execution_id,
+            agent_id: record.agent_id,
+            security_context: record.security_context,
+            public_key_b64: record.public_key_b64,
+            session_status: record.session_status,
+            expires_at: record.expires_at,
+            allowed_tool_patterns: record.allowed_tool_patterns,
+            tenant_id: record.tenant_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]

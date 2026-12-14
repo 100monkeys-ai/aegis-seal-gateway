@@ -352,3 +352,87 @@ mod session_purge_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod session_gauge_tests {
+    use super::*;
+    use crate::domain::SealSessionRecord;
+    use crate::infrastructure::errors::GatewayError;
+    use async_trait::async_trait;
+    use chrono::{DateTime, Utc};
+    use std::sync::Mutex;
+
+    /// A session store that only notes which of its methods were called.
+    #[derive(Default)]
+    struct Recording(Mutex<Vec<&'static str>>);
+
+    impl Recording {
+        fn note(&self, method: &'static str) {
+            self.0.lock().expect("calls").push(method);
+        }
+        fn calls(&self) -> Vec<&'static str> {
+            self.0.lock().expect("calls").clone()
+        }
+    }
+
+    #[async_trait]
+    impl SealSessionRepository for Recording {
+        async fn save(&self, _session: SealSessionRecord) -> Result<(), GatewayError> {
+            self.note("save");
+            Ok(())
+        }
+        async fn find_by_execution_id(
+            &self,
+            _execution_id: &str,
+        ) -> Result<Option<SealSessionRecord>, GatewayError> {
+            self.note("find_by_execution_id");
+            Ok(None)
+        }
+        async fn list_active_for_tenant(
+            &self,
+            _tenant_id: Option<&str>,
+        ) -> Result<Vec<SealSessionRecord>, GatewayError> {
+            self.note("list_active_for_tenant");
+            Ok(Vec::new())
+        }
+        async fn delete_by_execution_id(&self, _execution_id: &str) -> Result<bool, GatewayError> {
+            self.note("delete_by_execution_id");
+            Ok(false)
+        }
+        async fn count_active(&self, _now: DateTime<Utc>) -> Result<u64, GatewayError> {
+            self.note("count_active");
+            Ok(0)
+        }
+        async fn purge_expired_batch(
+            &self,
+            _before: DateTime<Utc>,
+            _limit: u32,
+        ) -> Result<u64, GatewayError> {
+            self.note("purge_expired_batch");
+            Ok(0)
+        }
+    }
+
+    /// **The active-session gauge counts in the database and loads no
+    /// session.** Until 2026-12-13 it listed every Active row, token included,
+    /// every 15 s on every member: PlanetScale's top query of its week. The
+    /// only call the gauge may make is `count_active`.
+    #[tokio::test]
+    async fn the_session_gauge_counts_and_loads_no_rows() {
+        let store = Arc::new(Recording::default());
+        spawn_session_gauge_task(store.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while store.calls().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let calls = store.calls();
+        assert!(
+            !calls.is_empty(),
+            "the gauge had not refreshed two seconds after it was spawned"
+        );
+        assert!(
+            calls.iter().all(|method| *method == "count_active"),
+            "the gauge called {calls:?}; it may only ask count_active"
+        );
+    }
+}

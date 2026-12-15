@@ -1041,7 +1041,7 @@ mod name_namespace_migration_tests {
         }
     }
 
-    /// The schema before this change (migrations 0001 to 0003, all
+    /// The schema before this change (migrations 0001 to 0004, all
     /// idempotent) with rows in it, then every migration: nothing is lost.
     #[sqlx::test(migrations = false)]
     async fn the_migration_keeps_every_existing_row(pool: sqlx::PgPool) {
@@ -1049,6 +1049,7 @@ mod name_namespace_migration_tests {
             include_str!("../../../migrations/0001_initial_schema.sql"),
             include_str!("../../../migrations/0002_tenant_id_columns.sql"),
             include_str!("../../../migrations/0003_seen_jtis_expires_at_index.sql"),
+            include_str!("../../../migrations/0004_seal_sessions_expires_at_index.sql"),
         ] {
             sqlx::raw_sql(sql).execute(&pool).await.expect("old schema");
         }

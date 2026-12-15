@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS security_contexts (
 );
 
 -- A name is unique within one tenant's rows, and among the global rows
--- (tenant_id IS NULL); never across tenants. As Postgres migration 0004.
+-- (tenant_id IS NULL); never across tenants. As Postgres migration 0005.
 CREATE UNIQUE INDEX IF NOT EXISTS api_specs_tenant_name_key ON api_specs (tenant_id, name) WHERE tenant_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS api_specs_global_name_key ON api_specs (name) WHERE tenant_id IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS workflows_tenant_name_key ON workflows (tenant_id, name) WHERE tenant_id IS NOT NULL;

@@ -25,7 +25,7 @@ use domain::{
     ApiSpecRepository, EphemeralCliToolRepository, JtiRepository, SealSessionRecord,
     SealSessionRepository, SecurityContextRepository, ToolWorkflowRepository,
 };
-use infrastructure::auth::{inject_seal_tenant_context, require_operator};
+use infrastructure::auth::require_operator;
 use infrastructure::config::GatewayConfig;
 use infrastructure::http_client::HttpClient;
 use infrastructure::metrics::{init_metrics, spawn_session_gauge_task, spawn_session_purge_task};
@@ -313,10 +313,15 @@ async fn build_state_dialling(
 /// `infrastructure::auth::is_public_path` names; a route added here is behind
 /// the operator check unless it is added to that list as well.
 fn build_http_router(state: AppState) -> Router {
+    // The envelope is the credential: its token and signature are verified
+    // by the handler, and the caller's tenant and kind are read from the
+    // verified token only. The body is read up to the configured limit.
     let seal_invoke_routes = Router::new()
         .route("/v1/invoke", post(invoke_seal))
         .route("/v1/seal/invoke", post(invoke_seal))
-        .layer(middleware::from_fn(inject_seal_tenant_context));
+        .layer(axum::extract::DefaultBodyLimit::max(
+            state.config.seal_body_limit_bytes,
+        ));
 
     let mut app = Router::new()
         .merge(SwaggerUi::new("/api-docs").url("/openapi.json", openapi_spec()))

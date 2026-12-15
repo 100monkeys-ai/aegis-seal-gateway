@@ -71,86 +71,26 @@ pub async fn require_operator(
     Ok(next.run(request).await)
 }
 
-/// Middleware for `/v1/invoke` and `/v1/seal/invoke`.
-///
-/// Reads the SEAL envelope body, extracts the `tenant_id` claim from the
-/// `security_token` JWT (without cryptographic verification — full verification
-/// happens inside `InvocationService::invoke_seal`), injects `TenantContext`
-/// into the request extensions, and re-assembles the body so the downstream
-/// handler can deserialize it normally.
-pub async fn inject_seal_tenant_context(
-    request: Request<Body>,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    let (parts, body) = request.into_parts();
-
-    // Buffer the entire request body so it can be deserialized and re-injected.
-    let bytes = axum::body::to_bytes(body, usize::MAX)
-        .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-
-    // Fail closed: every authenticated SEAL request MUST carry a verifiable
-    // tenant_id in its security token. A missing or unparseable claim is a
-    // hard 401 — there is no legitimate path that produces an empty
-    // TenantContext (the prior best-effort fallback was a tenant-isolation
-    // leak: callers without a valid token would inherit `None` and bypass
-    // tenant-scoped filtering downstream).
-    let claims = serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|v| {
-            v.get("security_token")
-                .and_then(|t| t.as_str())
-                .and_then(decode_jwt_claims_unverified)
-        })
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-
-    let tenant_id = claims
-        .get("tenant_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-
-    let identity_kind = identity_kind_from_claims(&claims);
-
-    let mut request = Request::from_parts(parts, Body::from(bytes));
-    request
-        .extensions_mut()
-        .insert(TenantContext::new(Some(tenant_id), identity_kind));
-
-    Ok(next.run(request).await)
-}
-
-/// Decode a JWT payload without signature verification and return the full claims object.
-///
-/// This is intentionally unverified — it is used only for routing/context injection.
-/// Cryptographic verification of the full SEAL token is performed later inside
-/// `InvocationService::invoke_seal` via `verify_and_extract`.
-fn decode_jwt_claims_unverified(token: &str) -> Option<serde_json::Value> {
-    let payload_b64 = token.split('.').nth(1)?;
-    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload_b64)
-        .ok()?;
-    serde_json::from_slice(&payload_bytes).ok()
-}
-
-/// Determine the caller's identity kind from JWT claims.
+/// The caller's identity kind from a verified token's `identity_kind` and
+/// `preferred_username` claims.
 ///
 /// Per ADR-100, only Keycloak service-account identities may delegate a tenant
 /// via request arguments. Service accounts in Keycloak are identifiable by the
 /// `service-account-` prefix on `preferred_username` (the canonical Keycloak
 /// convention), or by an explicit `identity_kind` claim emitted by
 /// upstream IAM mappers.
-fn identity_kind_from_claims(claims: &serde_json::Value) -> IdentityKind {
-    if let Some(kind) = claims.get("identity_kind").and_then(|v| v.as_str()) {
+pub fn identity_kind_of(
+    identity_kind: Option<&str>,
+    preferred_username: Option<&str>,
+) -> IdentityKind {
+    if let Some(kind) = identity_kind {
         if kind.eq_ignore_ascii_case("service_account")
             || kind.eq_ignore_ascii_case("service-account")
         {
             return IdentityKind::ServiceAccount;
         }
     }
-    if let Some(name) = claims.get("preferred_username").and_then(|v| v.as_str()) {
+    if let Some(name) = preferred_username {
         if name.starts_with("service-account-") {
             return IdentityKind::ServiceAccount;
         }
@@ -217,19 +157,10 @@ fn check_operator_role(
 fn identity_kind_from_jwt_claims(
     claims: &crate::infrastructure::jwks_validator::JwtClaims,
 ) -> IdentityKind {
-    if let Some(kind) = claims.get_claim("identity_kind").as_deref() {
-        if kind.eq_ignore_ascii_case("service_account")
-            || kind.eq_ignore_ascii_case("service-account")
-        {
-            return IdentityKind::ServiceAccount;
-        }
-    }
-    if let Some(name) = claims.get_claim("preferred_username").as_deref() {
-        if name.starts_with("service-account-") {
-            return IdentityKind::ServiceAccount;
-        }
-    }
-    IdentityKind::Consumer
+    identity_kind_of(
+        claims.get_claim("identity_kind").as_deref(),
+        claims.get_claim("preferred_username").as_deref(),
+    )
 }
 
 pub async fn verify_operator_token(
@@ -333,89 +264,5 @@ mod tests {
         let (tenant, kind) = check_operator_role(&claims, "aegis_role").expect("ok");
         assert_eq!(tenant.as_deref(), Some("tenant-x"));
         assert_eq!(kind, IdentityKind::ServiceAccount);
-    }
-
-    fn build_seal_envelope_body(token: &str) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({
-            "protocol": "seal/v1",
-            "security_token": token,
-            "payload": {},
-            "signature": "",
-            "timestamp": "2026-04-27T00:00:00Z"
-        }))
-        .expect("serialize envelope")
-    }
-
-    fn make_unsigned_jwt(claims: serde_json::Value) -> String {
-        use base64::Engine;
-        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(br#"{"alg":"none","typ":"JWT"}"#);
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&claims).expect("serialize claims"));
-        format!("{header}.{payload}.")
-    }
-
-    async fn run_seal_middleware(body_bytes: Vec<u8>) -> axum::http::StatusCode {
-        use axum::body::Body;
-        use axum::http::Request;
-        use axum::routing::post;
-        use axum::Router;
-        use tower::ServiceExt;
-
-        // A trivial downstream handler — if the middleware allows the request
-        // through, it returns 200; the regression tests assert the middleware
-        // rejects with 401 before ever reaching this handler.
-        async fn ok_handler() -> &'static str {
-            "ok"
-        }
-
-        let app: Router = Router::new()
-            .route("/v1/seal/invoke", post(ok_handler))
-            .layer(axum::middleware::from_fn(inject_seal_tenant_context));
-
-        let request = Request::builder()
-            .method("POST")
-            .uri("/v1/seal/invoke")
-            .body(Body::from(body_bytes))
-            .expect("build request");
-
-        let response = app.oneshot(request).await.expect("router oneshot");
-        response.status()
-    }
-
-    #[tokio::test]
-    async fn inject_seal_tenant_context_returns_401_on_missing_jwt_tenant() {
-        // JWT payload deliberately omits tenant_id.
-        let token = make_unsigned_jwt(serde_json::json!({
-            "sub": "agent-1",
-            "exec_id": "exec-1"
-        }));
-        let body_bytes = build_seal_envelope_body(&token);
-        let status = run_seal_middleware(body_bytes).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::UNAUTHORIZED,
-            "middleware must fail closed when JWT lacks tenant_id"
-        );
-    }
-
-    #[tokio::test]
-    async fn inject_seal_tenant_context_returns_401_on_unparseable_token() {
-        let body_bytes = build_seal_envelope_body("not-a-real-jwt");
-        let status = run_seal_middleware(body_bytes).await;
-        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn inject_seal_tenant_context_returns_401_on_empty_tenant_claim() {
-        // Whitespace-only tenant_id must be treated as absent.
-        let token = make_unsigned_jwt(serde_json::json!({
-            "sub": "agent-1",
-            "exec_id": "exec-1",
-            "tenant_id": "   "
-        }));
-        let body_bytes = build_seal_envelope_body(&token);
-        let status = run_seal_middleware(body_bytes).await;
-        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
     }
 }

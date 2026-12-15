@@ -81,7 +81,6 @@ impl InvocationService {
         &self,
         envelope: SealEnvelope,
         zaru_user_token: Option<&str>,
-        authenticated_identity_kind: IdentityKind,
     ) -> Result<Value, GatewayError> {
         let unsecured_claims: serde_json::Value = decode_unverified(&envelope.security_token)
             .inspect_err(|_| {
@@ -181,6 +180,7 @@ impl InvocationService {
         }
         // Every name in this call resolves in the call's tenant (the verified
         // `tenant_id` claim): its own registration, else a global one.
+        let identity_kind = call.identity_kind;
         let call_tenant = (!call.tenant_id.is_empty()).then(|| call.tenant_id.clone());
         let security_context = self
             .security_contexts
@@ -294,13 +294,12 @@ impl InvocationService {
                     zaru_user_token: zaru_user_token.map(ToString::to_string),
                     allow_human_delegated_credentials: allow_human_delegated,
                     authenticated_tenant,
-                    // Per ADR-100, the identity kind is derived from the
-                    // verified JWT claims by the SEAL middleware
-                    // (`inject_seal_tenant_context`) and propagated here so
+                    // Per ADR-100, the identity kind is read from the
+                    // verified security token (`verify_and_extract`), so
                     // service-account callers may delegate `tenant_id` while
                     // consumer callers remain bound to their authenticated
                     // tenant.
-                    authenticated_identity_kind,
+                    authenticated_identity_kind: identity_kind,
                 })
                 .await;
             let status = if result.is_ok() { "ok" } else { "error" };

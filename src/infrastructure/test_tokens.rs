@@ -381,6 +381,7 @@ pub fn gateway_config_trusting_test_keys(
         nfs_mount_port: 20048,
         orchestrator_url: None,
         grpc_tls: None,
+        seal_body_limit_bytes: crate::domain::config_manifest::DEFAULT_SEAL_BODY_LIMIT_BYTES,
         mcp_servers: Vec::new(),
     }
 }

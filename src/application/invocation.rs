@@ -13,7 +13,6 @@ use crate::domain::{
     EphemeralCliToolRepository, JtiRepository, SealSessionRepository, SealSessionStatus,
     SecurityContextRepository, ToolWorkflow, WorkflowId,
 };
-use crate::infrastructure::auth::IdentityKind;
 use crate::infrastructure::config::GatewayConfig;
 use crate::infrastructure::errors::GatewayError;
 use crate::infrastructure::errors::RefusalCode;

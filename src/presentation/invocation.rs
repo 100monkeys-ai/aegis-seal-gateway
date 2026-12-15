@@ -1,12 +1,11 @@
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::{Extension, Json};
+use axum::Json;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::application::ApiExplorerRequest;
 use crate::domain::SealEnvelope;
-use crate::infrastructure::auth::TenantContext;
 use crate::infrastructure::errors::{classify_seal_error, GatewayError, SealErrorResponse};
 use crate::presentation::control_plane::error_response;
 use crate::presentation::state::AppState;

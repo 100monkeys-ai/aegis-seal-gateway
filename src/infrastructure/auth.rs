@@ -5,7 +5,6 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use base64::Engine;
 
 use crate::infrastructure::config::GatewayConfig;
 use crate::presentation::state::AppState;
@@ -43,9 +42,7 @@ pub async fn require_operator(
     }
     if app_state.config.auth_disabled {
         let mut request = request;
-        request
-            .extensions_mut()
-            .insert(TenantContext::new(None, IdentityKind::Consumer));
+        request.extensions_mut().insert(TenantContext::new(None));
         return Ok(next.run(request).await);
     }
 
@@ -60,13 +57,13 @@ pub async fn require_operator(
         .or_else(|| auth.strip_prefix("bearer "))
         .ok_or(StatusCode::UNAUTHORIZED)?;
 
-    let (tenant_id, identity_kind) = verify_operator_token(&app_state.config, token).await?;
+    let (tenant_id, _) = verify_operator_token(&app_state.config, token).await?;
 
     // Inject tenant context into request extensions for downstream handlers (ADR-056).
     let mut request = request;
     request
         .extensions_mut()
-        .insert(TenantContext::new(tenant_id, identity_kind));
+        .insert(TenantContext::new(tenant_id));
 
     Ok(next.run(request).await)
 }
@@ -112,21 +109,17 @@ pub enum IdentityKind {
 /// Extracted tenant identity from an authenticated request (ADR-056).
 ///
 /// `tenant_id` is the authenticated tenant slug derived from the verified
-/// JWT (or `None` when authentication is disabled in dev). `identity_kind`
-/// records whether the caller is a human consumer or a service account, so
-/// downstream tenant-arg validation can apply ADR-100 delegation rules.
+/// JWT (or `None` when authentication is disabled in dev). A SEAL call's
+/// identity kind (ADR-100) is read from its verified token
+/// (`seal::verify_and_extract`), never from here.
 #[derive(Debug, Clone)]
 pub struct TenantContext {
     pub tenant_id: Option<String>,
-    pub identity_kind: IdentityKind,
 }
 
 impl TenantContext {
-    pub fn new(tenant_id: Option<String>, identity_kind: IdentityKind) -> Self {
-        Self {
-            tenant_id,
-            identity_kind,
-        }
+    pub fn new(tenant_id: Option<String>) -> Self {
+        Self { tenant_id }
     }
 }
 

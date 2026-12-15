@@ -574,6 +574,29 @@ mod operator_plane_tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
+    /// **The SEAL routes read a bounded body.** The route took any body
+    /// whole into memory before it looked at the token, so one request the
+    /// size of the gateway's memory needed no credential at all. A body over
+    /// the limit (`spec.network.seal_body_limit_bytes`, 8 MiB by default) is
+    /// refused `413` before it is read whole.
+    #[tokio::test]
+    async fn a_seal_body_over_the_limit_is_refused_before_it_is_read_whole() {
+        let (state, dir) = test_state().await;
+        let app = build_http_router(state);
+        for path in ["/v1/invoke", "/v1/seal/invoke"] {
+            let oversized = vec![b' '; 8 * 1024 * 1024 + 1];
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(oversized))
+                .expect("request");
+            let status = app.clone().oneshot(request).await.expect("router").status();
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn health_is_served_without_a_token() {
         let (state, dir) = test_state().await;

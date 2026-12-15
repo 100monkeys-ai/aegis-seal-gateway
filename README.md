@@ -139,7 +139,9 @@ spec:
   token's `iss` must equal exactly
 - `SEAL_GATEWAY_SEAL_JWT_AUDIENCE` (required) — the audience a SEAL security
   token's `aud` must name exactly
-- `SEAL_GATEWAY_AUTH_DISABLED` (default: `false`)
+- `SEAL_GATEWAY_AUTH_DISABLED` (default: `false`) — development only: a
+  gateway built without the cargo feature `dev-auth-disabled` refuses to
+  start with it set
 - `SEAL_GATEWAY_OPENBAO_ADDR`
   (required for `SystemJit`/`StaticRef` credential paths)
 - `SEAL_GATEWAY_OPENBAO_TOKEN`

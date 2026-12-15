@@ -457,6 +457,11 @@ impl SealGatewayConfigManifest {
         if self.spec.database.url.trim().is_empty() {
             anyhow::bail!("spec.database.url cannot be empty");
         }
+        if self.spec.auth.disabled && !cfg!(feature = "dev-auth-disabled") {
+            anyhow::bail!(
+                "spec.auth.disabled (SEAL_GATEWAY_AUTH_DISABLED) would let anyone call every operator route; only a development build, with the cargo feature dev-auth-disabled, may start with authentication off"
+            );
+        }
         if !self.spec.auth.disabled && self.spec.auth.operator_jwks_uri.trim().is_empty() {
             anyhow::bail!("spec.auth.operator_jwks_uri is required when auth is enabled");
         }

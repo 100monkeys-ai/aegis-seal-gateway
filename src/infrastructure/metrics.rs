@@ -307,7 +307,10 @@ mod session_purge_tests {
     /// first fixes, once per process, whether that line is ever logged, and
     /// a thread with no subscriber fixes "never": this test then captured
     /// nothing, whenever another test's purge got there first. Here a thread
-    /// with no subscriber always gets there first.
+    /// with no subscriber always gets there first, and the test keeps a
+    /// second dispatcher registered: with more than one, tracing-core asks
+    /// every registered dispatcher, this test's included, not the default of
+    /// whichever thread happens to arrive first.
     #[tokio::test]
     async fn every_purge_logs_its_count_at_info_even_when_it_is_zero() {
         let (store, dir) = store_with(&[("old", chrono::Duration::hours(3))]).await;
@@ -319,6 +322,7 @@ mod session_purge_tests {
             .with_writer(move || writer.clone())
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
 
         std::thread::spawn(|| {
             tokio::runtime::Builder::new_current_thread()

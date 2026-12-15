@@ -13,8 +13,12 @@
 //!   operator may read a global registration but not change it (403); only
 //!   the system operator writes global registrations.
 //! - **Claim** a name or id to create under it only when it is free or the
-//!   caller already owns it. One another tenant holds is refused as taken
-//!   (409); a global one, as forbidden (403).
+//!   caller already owns it. A global one is refused as forbidden (403).
+//!   Names are per tenant: a name resolves to the caller's tenant's own
+//!   registration, else the global one, never another tenant's, so a name
+//!   another tenant holds is simply free. Only a SEAL session's execution id
+//!   is shared across tenants, and one another tenant holds is refused as
+//!   taken (409).
 //!
 //! SEAL sessions differ in one point, as their list does: the system operator
 //! reaches every session, whoever owns it.

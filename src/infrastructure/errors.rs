@@ -143,8 +143,9 @@ pub enum GatewayError {
     Unauthorized,
     #[error("forbidden")]
     Forbidden,
-    /// A name or id another tenant already holds (AEGIS seal-gateway tenant
-    /// scope): creating under it is refused, never an overwrite.
+    /// Taken: a name already registered in its own namespace (the caller's
+    /// tenant, or the global one), or a SEAL session's execution id another
+    /// tenant holds. Creating under it is refused, never an overwrite.
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("database error: {0}")]
@@ -259,6 +260,12 @@ impl From<sqlx::Error> for GatewayError {
     fn from(value: sqlx::Error) -> Self {
         match value {
             sqlx::Error::PoolTimedOut => Self::PoolTimeout,
+            // A unique index refused the write: a name already taken in its
+            // own namespace (the caller's tenant, or the global one). Never
+            // another tenant's: names are unique per tenant.
+            sqlx::Error::Database(db) if db.is_unique_violation() => {
+                Self::Conflict("name taken".to_string())
+            }
             other => Self::Database(other.to_string()),
         }
     }

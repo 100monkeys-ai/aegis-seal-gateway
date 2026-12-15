@@ -49,9 +49,11 @@ impl WorkflowEngine {
         allow_human_delegated_credentials: bool,
         tenant_id: Option<&str>,
     ) -> Result<Value, GatewayError> {
+        // The name resolves in the caller's tenant: its own workflow, else a
+        // global one; with no tenant, a global one only.
         let workflow = self
             .workflows
-            .find_by_name(name)
+            .find_by_name(tenant_id, name)
             .await?
             .ok_or_else(|| GatewayError::NotFound(format!("workflow '{name}' not found")))?;
         self.invoke(

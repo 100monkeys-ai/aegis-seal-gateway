@@ -1,6 +1,6 @@
 CREATE TABLE IF NOT EXISTS api_specs (
   id TEXT PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
   base_url TEXT NOT NULL,
   source_url TEXT,
   raw_spec TEXT NOT NULL,
@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS api_specs (
 
 CREATE TABLE IF NOT EXISTS workflows (
   id TEXT PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
   description TEXT NOT NULL,
   input_schema TEXT NOT NULL,
   api_spec_id TEXT NOT NULL,
@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS workflows (
 );
 
 CREATE TABLE IF NOT EXISTS cli_tools (
-  name TEXT PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
   description TEXT NOT NULL,
   docker_image TEXT NOT NULL,
   allowed_subcommands TEXT NOT NULL,
@@ -47,12 +48,24 @@ CREATE TABLE IF NOT EXISTS seal_sessions (
 CREATE INDEX IF NOT EXISTS seal_sessions_expires_at_idx ON seal_sessions (expires_at);
 
 CREATE TABLE IF NOT EXISTS security_contexts (
-  name TEXT PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
   capabilities TEXT NOT NULL,
   deny_list TEXT NOT NULL DEFAULT '[]',
   description TEXT NOT NULL DEFAULT '',
   tenant_id TEXT
 );
+
+-- A name is unique within one tenant's rows, and among the global rows
+-- (tenant_id IS NULL); never across tenants. As Postgres migration 0005.
+CREATE UNIQUE INDEX IF NOT EXISTS api_specs_tenant_name_key ON api_specs (tenant_id, name) WHERE tenant_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS api_specs_global_name_key ON api_specs (name) WHERE tenant_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS workflows_tenant_name_key ON workflows (tenant_id, name) WHERE tenant_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS workflows_global_name_key ON workflows (name) WHERE tenant_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS cli_tools_tenant_name_key ON cli_tools (tenant_id, name) WHERE tenant_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS cli_tools_global_name_key ON cli_tools (name) WHERE tenant_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS security_contexts_tenant_name_key ON security_contexts (tenant_id, name) WHERE tenant_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS security_contexts_global_name_key ON security_contexts (name) WHERE tenant_id IS NULL;
 
 CREATE TABLE IF NOT EXISTS seen_jtis (
   jti TEXT PRIMARY KEY,

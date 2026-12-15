@@ -13,9 +13,17 @@ use crate::infrastructure::errors::GatewayError;
 pub trait ToolWorkflowRepository: Send + Sync {
     async fn save(&self, workflow: ToolWorkflow) -> Result<(), GatewayError>;
     async fn find_by_id(&self, id: WorkflowId) -> Result<Option<ToolWorkflow>, GatewayError>;
-    async fn find_by_name(&self, name: &str) -> Result<Option<ToolWorkflow>, GatewayError>;
-    /// List workflows visible to `tenant_id`: tenant-owned rows plus system-global rows
-    /// (`tenant_id IS NULL`). Pass `None` to return only system-global rows.
+    /// The registration `name` names for `tenant`: the tenant's own, else the
+    /// global one (`tenant_id IS NULL`). With no tenant, only a global one.
+    async fn find_by_name(
+        &self,
+        tenant: Option<&str>,
+        name: &str,
+    ) -> Result<Option<ToolWorkflow>, GatewayError>;
+    /// List workflows visible to `tenant_id`: the tenant's own rows, and each
+    /// global row (`tenant_id IS NULL`) whose name the tenant does not hold
+    /// itself, so the list shows what each name resolves to. Pass `None` to
+    /// return only global rows.
     async fn list_for_tenant(
         &self,
         tenant_id: Option<&str>,
@@ -28,8 +36,10 @@ pub trait ApiSpecRepository: Send + Sync {
     async fn save(&self, spec: ApiSpec) -> Result<(), GatewayError>;
     async fn find_by_id(&self, id: ApiSpecId) -> Result<Option<ApiSpec>, GatewayError>;
     async fn find_by_source_url(&self, url: &str) -> Result<Option<ApiSpec>, GatewayError>;
-    /// List specs visible to `tenant_id`: tenant-owned rows plus system-global rows
-    /// (`tenant_id IS NULL`). Pass `None` to return only system-global rows.
+    /// List specs visible to `tenant_id`: the tenant's own rows, and each
+    /// global row (`tenant_id IS NULL`) whose name the tenant does not hold
+    /// itself, so the list shows what each name resolves to. Pass `None` to
+    /// return only global rows.
     async fn list_for_tenant(
         &self,
         tenant_id: Option<&str>,
@@ -39,15 +49,27 @@ pub trait ApiSpecRepository: Send + Sync {
 
 #[async_trait]
 pub trait EphemeralCliToolRepository: Send + Sync {
+    /// Insert or replace the tool named `tool.name` in `tool.tenant_id`'s
+    /// namespace.
     async fn save(&self, tool: EphemeralCliTool) -> Result<(), GatewayError>;
-    async fn find_by_name(&self, name: &str) -> Result<Option<EphemeralCliTool>, GatewayError>;
-    /// List CLI tools visible to `tenant_id`: tenant-owned rows plus system-global rows
-    /// (`tenant_id IS NULL`). Pass `None` to return only system-global rows.
+    /// The registration `name` names for `tenant`: the tenant's own, else the
+    /// global one (`tenant_id IS NULL`). With no tenant, only a global one.
+    async fn find_by_name(
+        &self,
+        tenant: Option<&str>,
+        name: &str,
+    ) -> Result<Option<EphemeralCliTool>, GatewayError>;
+    /// List CLI tools visible to `tenant_id`: the tenant's own rows, and each
+    /// global row (`tenant_id IS NULL`) whose name the tenant does not hold
+    /// itself, so the list shows what each name resolves to. Pass `None` to
+    /// return only global rows.
     async fn list_for_tenant(
         &self,
         tenant_id: Option<&str>,
     ) -> Result<Vec<EphemeralCliToolSummary>, GatewayError>;
-    async fn delete(&self, name: &str) -> Result<(), GatewayError>;
+    /// Delete the tool named `name` in `tenant`'s own namespace (with no
+    /// tenant, the global one); never another namespace's.
+    async fn delete(&self, tenant: Option<&str>, name: &str) -> Result<(), GatewayError>;
 }
 
 #[async_trait]
@@ -116,10 +138,20 @@ pub async fn purge_expired_sessions(
 
 #[async_trait]
 pub trait SecurityContextRepository: Send + Sync {
+    /// Insert or replace the context named `context.name` in
+    /// `context.tenant_id`'s namespace.
     async fn save(&self, context: SecurityContext) -> Result<(), GatewayError>;
-    async fn find_by_name(&self, name: &str) -> Result<Option<SecurityContext>, GatewayError>;
-    /// List security contexts visible to `tenant_id`: tenant-owned rows plus system-global rows
-    /// (`tenant_id IS NULL`). Pass `None` to return only system-global rows.
+    /// The registration `name` names for `tenant`: the tenant's own, else the
+    /// global one (`tenant_id IS NULL`). With no tenant, only a global one.
+    async fn find_by_name(
+        &self,
+        tenant: Option<&str>,
+        name: &str,
+    ) -> Result<Option<SecurityContext>, GatewayError>;
+    /// List security contexts visible to `tenant_id`: the tenant's own rows, and each
+    /// global row (`tenant_id IS NULL`) whose name the tenant does not hold
+    /// itself, so the list shows what each name resolves to. Pass `None` to
+    /// return only global rows.
     async fn list_for_tenant(
         &self,
         tenant_id: Option<&str>,

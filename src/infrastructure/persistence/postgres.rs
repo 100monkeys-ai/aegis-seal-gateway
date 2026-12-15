@@ -14,7 +14,7 @@ use crate::domain::{
     ToolWorkflowRepository, ToolWorkflowSummary, WorkflowId,
 };
 use crate::infrastructure::errors::GatewayError;
-use crate::infrastructure::persistence::EventStore;
+use crate::infrastructure::persistence::{name_conflict_target, EventStore};
 
 #[derive(Clone)]
 pub struct PostgresStore {
@@ -132,20 +132,12 @@ impl ApiSpecRepository for PostgresStore {
         &self,
         tenant_id: Option<&str>,
     ) -> Result<Vec<ApiSpecSummary>, GatewayError> {
-        let rows = if let Some(tid) = tenant_id {
-            sqlx::query(
-                "SELECT id,name,source_url FROM api_specs WHERE tenant_id=$1 OR tenant_id IS NULL ORDER BY name",
-            )
-            .bind(tid)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT id,name,source_url FROM api_specs WHERE tenant_id IS NULL ORDER BY name",
-            )
-            .fetch_all(&self.pool)
-            .await?
-        };
+        let rows = sqlx::query(
+            "SELECT id,name,source_url FROM api_specs WHERE tenant_id=$1 OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM api_specs own WHERE own.tenant_id=$1 AND own.name=api_specs.name)) ORDER BY name",
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter()
             .map(|row| {
                 Ok(ApiSpecSummary {
@@ -232,11 +224,16 @@ impl ToolWorkflowRepository for PostgresStore {
         row.map(workflow_from_row).transpose()
     }
 
-    async fn find_by_name(&self, name: &str) -> Result<Option<ToolWorkflow>, GatewayError> {
+    async fn find_by_name(
+        &self,
+        tenant: Option<&str>,
+        name: &str,
+    ) -> Result<Option<ToolWorkflow>, GatewayError> {
         let row = sqlx::query(
-            "SELECT id,name,description,input_schema,api_spec_id,steps,created_at,tenant_id FROM workflows WHERE name=$1",
+            "SELECT id,name,description,input_schema,api_spec_id,steps,created_at,tenant_id FROM workflows WHERE name=$1 AND (tenant_id=$2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
         )
         .bind(name)
+        .bind(tenant)
         .fetch_optional(&self.pool)
         .await?;
         row.map(workflow_from_row).transpose()
@@ -246,20 +243,12 @@ impl ToolWorkflowRepository for PostgresStore {
         &self,
         tenant_id: Option<&str>,
     ) -> Result<Vec<ToolWorkflowSummary>, GatewayError> {
-        let rows = if let Some(tid) = tenant_id {
-            sqlx::query(
-                "SELECT id,name,description,input_schema FROM workflows WHERE tenant_id=$1 OR tenant_id IS NULL ORDER BY name",
-            )
-            .bind(tid)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT id,name,description,input_schema FROM workflows WHERE tenant_id IS NULL ORDER BY name",
-            )
-            .fetch_all(&self.pool)
-            .await?
-        };
+        let rows = sqlx::query(
+            "SELECT id,name,description,input_schema FROM workflows WHERE tenant_id=$1 OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM workflows own WHERE own.tenant_id=$1 AND own.name=workflows.name)) ORDER BY name",
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter()
             .map(|row| {
                 Ok(ToolWorkflowSummary {
@@ -314,19 +303,19 @@ fn workflow_from_row(row: sqlx::postgres::PgRow) -> Result<ToolWorkflow, Gateway
 impl EphemeralCliToolRepository for PostgresStore {
     async fn save(&self, tool: EphemeralCliTool) -> Result<(), GatewayError> {
         tool.validate()?;
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"INSERT INTO cli_tools
             (name, description, docker_image, allowed_subcommands, require_semantic_judge, default_timeout_seconds, registry_credential_path, tenant_id)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            ON CONFLICT (name) DO UPDATE SET
+            ON CONFLICT {} DO UPDATE SET
               description = EXCLUDED.description,
               docker_image = EXCLUDED.docker_image,
               allowed_subcommands = EXCLUDED.allowed_subcommands,
               require_semantic_judge = EXCLUDED.require_semantic_judge,
               default_timeout_seconds = EXCLUDED.default_timeout_seconds,
-              registry_credential_path = EXCLUDED.registry_credential_path,
-              tenant_id = EXCLUDED.tenant_id"#,
-        )
+              registry_credential_path = EXCLUDED.registry_credential_path"#,
+            name_conflict_target(tool.tenant_id.as_deref())
+        )))
         .bind(tool.name)
         .bind(tool.description)
         .bind(tool.docker_image)
@@ -344,11 +333,16 @@ impl EphemeralCliToolRepository for PostgresStore {
         Ok(())
     }
 
-    async fn find_by_name(&self, name: &str) -> Result<Option<EphemeralCliTool>, GatewayError> {
+    async fn find_by_name(
+        &self,
+        tenant: Option<&str>,
+        name: &str,
+    ) -> Result<Option<EphemeralCliTool>, GatewayError> {
         let row = sqlx::query(
-            "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge,default_timeout_seconds,registry_credential_path,tenant_id FROM cli_tools WHERE name=$1",
+            "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge,default_timeout_seconds,registry_credential_path,tenant_id FROM cli_tools WHERE name=$1 AND (tenant_id=$2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
         )
         .bind(name)
+        .bind(tenant)
         .fetch_optional(&self.pool)
         .await?;
         row.map(cli_tool_from_row).transpose()
@@ -358,20 +352,12 @@ impl EphemeralCliToolRepository for PostgresStore {
         &self,
         tenant_id: Option<&str>,
     ) -> Result<Vec<EphemeralCliToolSummary>, GatewayError> {
-        let rows = if let Some(tid) = tenant_id {
-            sqlx::query(
-                "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge FROM cli_tools WHERE tenant_id=$1 OR tenant_id IS NULL ORDER BY name",
-            )
-            .bind(tid)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge FROM cli_tools WHERE tenant_id IS NULL ORDER BY name",
-            )
-            .fetch_all(&self.pool)
-            .await?
-        };
+        let rows = sqlx::query(
+            "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge FROM cli_tools WHERE tenant_id=$1 OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM cli_tools own WHERE own.tenant_id=$1 AND own.name=cli_tools.name)) ORDER BY name",
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter()
             .map(|row| {
                 Ok(EphemeralCliToolSummary {
@@ -387,9 +373,10 @@ impl EphemeralCliToolRepository for PostgresStore {
             .collect()
     }
 
-    async fn delete(&self, name: &str) -> Result<(), GatewayError> {
-        sqlx::query("DELETE FROM cli_tools WHERE name=$1")
+    async fn delete(&self, tenant: Option<&str>, name: &str) -> Result<(), GatewayError> {
+        sqlx::query("DELETE FROM cli_tools WHERE name=$1 AND tenant_id IS NOT DISTINCT FROM $2")
             .bind(name)
+            .bind(tenant)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -546,15 +533,15 @@ fn seal_session_from_pg_row(
 #[async_trait]
 impl SecurityContextRepository for PostgresStore {
     async fn save(&self, context: SecurityContext) -> Result<(), GatewayError> {
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"INSERT INTO security_contexts(name, capabilities, deny_list, description, tenant_id)
                VALUES ($1, $2, $3, $4, $5)
-               ON CONFLICT (name) DO UPDATE SET
+               ON CONFLICT {} DO UPDATE SET
                  capabilities = EXCLUDED.capabilities,
                  deny_list = EXCLUDED.deny_list,
-                 description = EXCLUDED.description,
-                 tenant_id = EXCLUDED.tenant_id"#,
-        )
+                 description = EXCLUDED.description"#,
+            name_conflict_target(context.tenant_id.as_deref())
+        )))
         .bind(context.name)
         .bind(serde_json::to_string(&context.capabilities)?)
         .bind(serde_json::to_string(&context.deny_list)?)
@@ -565,11 +552,16 @@ impl SecurityContextRepository for PostgresStore {
         Ok(())
     }
 
-    async fn find_by_name(&self, name: &str) -> Result<Option<SecurityContext>, GatewayError> {
+    async fn find_by_name(
+        &self,
+        tenant: Option<&str>,
+        name: &str,
+    ) -> Result<Option<SecurityContext>, GatewayError> {
         let row = sqlx::query(
-            "SELECT name, capabilities, deny_list, description, tenant_id FROM security_contexts WHERE name = $1",
+            "SELECT name, capabilities, deny_list, description, tenant_id FROM security_contexts WHERE name = $1 AND (tenant_id=$2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
         )
         .bind(name)
+        .bind(tenant)
         .fetch_optional(&self.pool)
         .await?;
         row.map(|r| {
@@ -588,20 +580,12 @@ impl SecurityContextRepository for PostgresStore {
         &self,
         tenant_id: Option<&str>,
     ) -> Result<Vec<SecurityContext>, GatewayError> {
-        let rows = if let Some(tid) = tenant_id {
-            sqlx::query(
-                "SELECT name, capabilities, deny_list, description, tenant_id FROM security_contexts WHERE tenant_id=$1 OR tenant_id IS NULL ORDER BY name",
-            )
-            .bind(tid)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT name, capabilities, deny_list, description, tenant_id FROM security_contexts WHERE tenant_id IS NULL ORDER BY name",
-            )
-            .fetch_all(&self.pool)
-            .await?
-        };
+        let rows = sqlx::query(
+            "SELECT name, capabilities, deny_list, description, tenant_id FROM security_contexts WHERE tenant_id=$1 OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM security_contexts own WHERE own.tenant_id=$1 AND own.name=security_contexts.name)) ORDER BY name",
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter()
             .map(|row| {
                 Ok(SecurityContext {
@@ -975,5 +959,133 @@ mod tests {
 
         assert_eq!(total, 6_000, "rows the three purges report together");
         assert_eq!(session_ids(&pool).await, vec!["live".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod name_namespace_migration_tests {
+    //! The production schema names every registration within its tenant:
+    //! `(tenant_id, name)` is unique for a tenant's rows, `name` among the
+    //! global rows (no tenant), and the same name in two tenants, or in a
+    //! tenant and the global namespace, is allowed. The migration is forward
+    //! only: rows written under the old schema are all still there after it.
+
+    use sqlx::Row;
+
+    const TABLES: [&str; 4] = ["api_specs", "workflows", "cli_tools", "security_contexts"];
+
+    /// Insert one row of `table` named `name` for `tenant`, with every other
+    /// required column filled.
+    async fn insert(
+        pool: &sqlx::PgPool,
+        table: &str,
+        name: &str,
+        tenant: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let query = match table {
+            "api_specs" => sqlx::query(
+                "INSERT INTO api_specs (id, name, base_url, raw_spec, operations, credential_path, created_at, tenant_id) \
+                 VALUES ($1, $2, 'https://x.test', '{}', '{}', '\"None\"', '2026-12-15T00:00:00+00:00', $3)",
+            )
+            .bind(id),
+            "workflows" => sqlx::query(
+                "INSERT INTO workflows (id, name, description, input_schema, api_spec_id, steps, created_at, tenant_id) \
+                 VALUES ($1, $2, '', '{}', 'spec', '[]', '2026-12-15T00:00:00+00:00', $3)",
+            )
+            .bind(id),
+            "cli_tools" => sqlx::query(
+                "INSERT INTO cli_tools (name, description, docker_image, allowed_subcommands, require_semantic_judge, default_timeout_seconds, tenant_id) \
+                 VALUES ($1, '', 'alpine', '[]', false, 30, $2)",
+            ),
+            "security_contexts" => sqlx::query(
+                "INSERT INTO security_contexts (name, capabilities, tenant_id) VALUES ($1, '[]', $2)",
+            ),
+            other => panic!("no table {other}"),
+        };
+        query
+            .bind(name)
+            .bind(tenant)
+            .execute(pool)
+            .await
+            .map(|_| ())
+    }
+
+    fn is_unique_violation(error: &sqlx::Error) -> bool {
+        matches!(error, sqlx::Error::Database(db) if db.is_unique_violation())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_name_is_unique_per_tenant_and_among_globals_only(pool: sqlx::PgPool) {
+        for table in TABLES {
+            insert(&pool, table, "shared", Some("tenant-a"))
+                .await
+                .unwrap_or_else(|e| panic!("{table}: tenant-a's 'shared': {e}"));
+            insert(&pool, table, "shared", Some("tenant-b"))
+                .await
+                .unwrap_or_else(|e| panic!("{table}: tenant-b's 'shared' beside tenant-a's: {e}"));
+            insert(&pool, table, "shared", None)
+                .await
+                .unwrap_or_else(|e| panic!("{table}: a global 'shared' beside the tenants': {e}"));
+
+            let again = insert(&pool, table, "shared", Some("tenant-a")).await;
+            assert!(
+                again.as_ref().is_err_and(is_unique_violation),
+                "{table}: a second 'shared' in tenant-a was accepted: {again:?}"
+            );
+            let again = insert(&pool, table, "shared", None).await;
+            assert!(
+                again.as_ref().is_err_and(is_unique_violation),
+                "{table}: a second global 'shared' was accepted: {again:?}"
+            );
+        }
+    }
+
+    /// The schema before this change (migrations 0001 to 0004, all
+    /// idempotent) with rows in it, then every migration: nothing is lost.
+    #[sqlx::test(migrations = false)]
+    async fn the_migration_keeps_every_existing_row(pool: sqlx::PgPool) {
+        for sql in [
+            include_str!("../../../migrations/0001_initial_schema.sql"),
+            include_str!("../../../migrations/0002_tenant_id_columns.sql"),
+            include_str!("../../../migrations/0003_seen_jtis_expires_at_index.sql"),
+            include_str!("../../../migrations/0004_seal_sessions_expires_at_index.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.expect("old schema");
+        }
+        for table in TABLES {
+            insert(&pool, table, "global-one", None)
+                .await
+                .unwrap_or_else(|e| panic!("{table}: seed: {e}"));
+            insert(&pool, table, "tenant-one", Some("tenant-a"))
+                .await
+                .unwrap_or_else(|e| panic!("{table}: seed: {e}"));
+        }
+
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations run over the old schema");
+
+        for table in TABLES {
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT name, tenant_id FROM {table} ORDER BY name"
+            )))
+            .fetch_all(&pool)
+            .await
+            .expect("read back");
+            let kept: Vec<(String, Option<String>)> = rows
+                .iter()
+                .map(|row| (row.get("name"), row.get("tenant_id")))
+                .collect();
+            assert_eq!(
+                kept,
+                vec![
+                    ("global-one".to_string(), None),
+                    ("tenant-one".to_string(), Some("tenant-a".to_string())),
+                ],
+                "{table}: rows changed across the migration"
+            );
+        }
     }
 }

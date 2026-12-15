@@ -179,9 +179,12 @@ impl InvocationService {
                 call.tool_name
             )));
         }
+        // Every name in this call resolves in the call's tenant (the verified
+        // `tenant_id` claim): its own registration, else a global one.
+        let call_tenant = (!call.tenant_id.is_empty()).then(|| call.tenant_id.clone());
         let security_context = self
             .security_contexts
-            .find_by_name(&session.security_context)
+            .find_by_name(call_tenant.as_deref(), &session.security_context)
             .await?
             .ok_or_else(|| {
                 record_attestation("forbidden");
@@ -243,7 +246,7 @@ impl InvocationService {
 
         if self
             .cli_tools
-            .find_by_name(&call.tool_name)
+            .find_by_name(call_tenant.as_deref(), &call.tool_name)
             .await?
             .is_some()
         {
@@ -346,7 +349,7 @@ impl InvocationService {
     ) -> Result<Value, GatewayError> {
         let security_context = self
             .security_contexts
-            .find_by_name("internal")
+            .find_by_name(None, "internal")
             .await?
             .ok_or_else(|| {
                 GatewayError::Internal("missing required security context 'internal'".to_string())
@@ -366,7 +369,13 @@ impl InvocationService {
             return engine.invoke(tool_name, &args, bearer).await;
         }
 
-        if self.cli_tools.find_by_name(tool_name).await?.is_some() {
+        // Internal calls run with no tenant: they resolve global names only.
+        if self
+            .cli_tools
+            .find_by_name(None, tool_name)
+            .await?
+            .is_some()
+        {
             let command = args
                 .get("subcommand")
                 .and_then(|v| v.as_str())
@@ -467,7 +476,7 @@ impl InvocationService {
         };
         let security_context = self
             .security_contexts
-            .find_by_name("internal")
+            .find_by_name(None, "internal")
             .await?
             .ok_or_else(|| {
                 GatewayError::Internal("missing required security context 'internal'".to_string())

@@ -2,8 +2,10 @@
 //! lists show: its own tenant's registrations and the global ones. Another
 //! tenant's registration answers 404, as one that does not exist would, and
 //! stays as it was. A global registration (no tenant) it may read but not
-//! change: only an operator bound to no tenant writes those (403). A name
-//! another tenant holds cannot be taken over by registering it again (409).
+//! change: only an operator bound to no tenant writes those (403). Names are
+//! per tenant (`tenant_name_namespace_tests`): registering a name another
+//! tenant holds creates the caller's own and leaves theirs as it was. A SEAL
+//! session's execution id another tenant holds is refused as taken (409).
 //! The gRPC workflow service keeps the same rules, and stamps a workflow it
 //! creates with its caller's tenant.
 
@@ -328,7 +330,7 @@ async fn a_workflow_cannot_be_built_on_another_tenants_spec() {
 }
 
 #[tokio::test]
-async fn another_tenants_cli_tool_is_neither_deleted_nor_taken_over() {
+async fn another_tenants_cli_tool_is_neither_deleted_nor_overwritten() {
     let gw = Gateway::new().await;
     gw.ok(
         Method::POST,
@@ -350,16 +352,18 @@ async fn another_tenants_cli_tool_is_neither_deleted_nor_taken_over() {
             Some(cli_tool_body("cli-a", "alpine:b")),
         )
         .await;
+    // Names are per tenant: tenant-b registers its own 'cli-a', beside
+    // tenant-a's, and learns nothing of it.
     assert_eq!(
         status,
-        StatusCode::CONFLICT,
-        "re-registering tenant-a's name as tenant-b: {body}"
+        StatusCode::OK,
+        "tenant-b registering its own 'cli-a': {body}"
     );
 
     let tool = gw
         .state
         .cli_tools
-        .find_by_name("cli-a")
+        .find_by_name(A, "cli-a")
         .await
         .expect("find")
         .expect("tenant-a's tool is still there");
@@ -375,7 +379,7 @@ async fn another_tenants_cli_tool_is_neither_deleted_nor_taken_over() {
 }
 
 #[tokio::test]
-async fn another_tenants_security_context_is_not_found_and_not_taken_over() {
+async fn another_tenants_security_context_is_not_found_and_not_overwritten() {
     let gw = Gateway::new().await;
     gw.ok(
         Method::POST,
@@ -399,14 +403,14 @@ async fn another_tenants_security_context_is_not_found_and_not_taken_over() {
         .await;
     assert_eq!(
         status,
-        StatusCode::CONFLICT,
-        "re-registering tenant-a's name as tenant-b: {body}"
+        StatusCode::OK,
+        "tenant-b registering its own 'ctx-a': {body}"
     );
 
     let context = gw
         .state
         .security_contexts
-        .find_by_name("ctx-a")
+        .find_by_name(A, "ctx-a")
         .await
         .expect("find")
         .expect("tenant-a's context is still there");
@@ -481,7 +485,7 @@ async fn a_tenant_neither_overwrites_nor_deletes_a_global_registration() {
     let seeded = gw
         .state
         .security_contexts
-        .find_by_name("aegis-system-default")
+        .find_by_name(SYSTEM, "aegis-system-default")
         .await
         .expect("find")
         .expect("the seeded system context");
@@ -510,7 +514,7 @@ async fn a_tenant_neither_overwrites_nor_deletes_a_global_registration() {
     let after = gw
         .state
         .security_contexts
-        .find_by_name("aegis-system-default")
+        .find_by_name(SYSTEM, "aegis-system-default")
         .await
         .expect("find")
         .expect("still there");
@@ -551,7 +555,7 @@ async fn a_tenant_neither_overwrites_nor_deletes_a_global_registration() {
     let tool = gw
         .state
         .cli_tools
-        .find_by_name("cli-global")
+        .find_by_name(SYSTEM, "cli-global")
         .await
         .expect("find")
         .expect("the global tool is still there");

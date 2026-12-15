@@ -977,3 +977,130 @@ mod tests {
         assert_eq!(session_ids(&pool).await, vec!["live".to_string()]);
     }
 }
+
+#[cfg(test)]
+mod name_namespace_migration_tests {
+    //! The production schema names every registration within its tenant:
+    //! `(tenant_id, name)` is unique for a tenant's rows, `name` among the
+    //! global rows (no tenant), and the same name in two tenants, or in a
+    //! tenant and the global namespace, is allowed. The migration is forward
+    //! only: rows written under the old schema are all still there after it.
+
+    use sqlx::Row;
+
+    const TABLES: [&str; 4] = ["api_specs", "workflows", "cli_tools", "security_contexts"];
+
+    /// Insert one row of `table` named `name` for `tenant`, with every other
+    /// required column filled.
+    async fn insert(
+        pool: &sqlx::PgPool,
+        table: &str,
+        name: &str,
+        tenant: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let query = match table {
+            "api_specs" => sqlx::query(
+                "INSERT INTO api_specs (id, name, base_url, raw_spec, operations, credential_path, created_at, tenant_id) \
+                 VALUES ($1, $2, 'https://x.test', '{}', '{}', '\"None\"', '2026-12-15T00:00:00+00:00', $3)",
+            )
+            .bind(id),
+            "workflows" => sqlx::query(
+                "INSERT INTO workflows (id, name, description, input_schema, api_spec_id, steps, created_at, tenant_id) \
+                 VALUES ($1, $2, '', '{}', 'spec', '[]', '2026-12-15T00:00:00+00:00', $3)",
+            )
+            .bind(id),
+            "cli_tools" => sqlx::query(
+                "INSERT INTO cli_tools (name, description, docker_image, allowed_subcommands, require_semantic_judge, default_timeout_seconds, tenant_id) \
+                 VALUES ($1, '', 'alpine', '[]', false, 30, $2)",
+            ),
+            "security_contexts" => sqlx::query(
+                "INSERT INTO security_contexts (name, capabilities, tenant_id) VALUES ($1, '[]', $2)",
+            ),
+            other => panic!("no table {other}"),
+        };
+        query
+            .bind(name)
+            .bind(tenant)
+            .execute(pool)
+            .await
+            .map(|_| ())
+    }
+
+    fn is_unique_violation(error: &sqlx::Error) -> bool {
+        matches!(error, sqlx::Error::Database(db) if db.is_unique_violation())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_name_is_unique_per_tenant_and_among_globals_only(pool: sqlx::PgPool) {
+        for table in TABLES {
+            insert(&pool, table, "shared", Some("tenant-a"))
+                .await
+                .unwrap_or_else(|e| panic!("{table}: tenant-a's 'shared': {e}"));
+            insert(&pool, table, "shared", Some("tenant-b"))
+                .await
+                .unwrap_or_else(|e| panic!("{table}: tenant-b's 'shared' beside tenant-a's: {e}"));
+            insert(&pool, table, "shared", None)
+                .await
+                .unwrap_or_else(|e| panic!("{table}: a global 'shared' beside the tenants': {e}"));
+
+            let again = insert(&pool, table, "shared", Some("tenant-a")).await;
+            assert!(
+                again.as_ref().is_err_and(is_unique_violation),
+                "{table}: a second 'shared' in tenant-a was accepted: {again:?}"
+            );
+            let again = insert(&pool, table, "shared", None).await;
+            assert!(
+                again.as_ref().is_err_and(is_unique_violation),
+                "{table}: a second global 'shared' was accepted: {again:?}"
+            );
+        }
+    }
+
+    /// The schema before this change (migrations 0001 to 0003, all
+    /// idempotent) with rows in it, then every migration: nothing is lost.
+    #[sqlx::test(migrations = false)]
+    async fn the_migration_keeps_every_existing_row(pool: sqlx::PgPool) {
+        for sql in [
+            include_str!("../../../migrations/0001_initial_schema.sql"),
+            include_str!("../../../migrations/0002_tenant_id_columns.sql"),
+            include_str!("../../../migrations/0003_seen_jtis_expires_at_index.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.expect("old schema");
+        }
+        for table in TABLES {
+            insert(&pool, table, "global-one", None)
+                .await
+                .unwrap_or_else(|e| panic!("{table}: seed: {e}"));
+            insert(&pool, table, "tenant-one", Some("tenant-a"))
+                .await
+                .unwrap_or_else(|e| panic!("{table}: seed: {e}"));
+        }
+
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations run over the old schema");
+
+        for table in TABLES {
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT name, tenant_id FROM {table} ORDER BY name"
+            )))
+            .fetch_all(&pool)
+            .await
+            .expect("read back");
+            let kept: Vec<(String, Option<String>)> = rows
+                .iter()
+                .map(|row| (row.get("name"), row.get("tenant_id")))
+                .collect();
+            assert_eq!(
+                kept,
+                vec![
+                    ("global-one".to_string(), None),
+                    ("tenant-one".to_string(), Some("tenant-a".to_string())),
+                ],
+                "{table}: rows changed across the migration"
+            );
+        }
+    }
+}

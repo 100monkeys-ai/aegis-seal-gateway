@@ -1,0 +1,446 @@
+//! Every tenant names its registrations in its own namespace.
+//!
+//! A spec, workflow, CLI tool or security context name is unique within one
+//! tenant, and among the global registrations (no tenant): never across
+//! tenants. So a name another tenant holds is free to take, and registering
+//! it reveals nothing about the other tenant (no 409) and changes nothing of
+//! theirs.
+//!
+//! A name resolves, for a caller acting for a tenant, to that tenant's own
+//! registration, else to the global one; for the system (no tenant), to the
+//! global one only. A tenant cannot register a name a global registration
+//! holds (403, the tenant-scope rule), so a tenant's own row stands beside a
+//! global of the same name only when the system operator registered the
+//! global after the tenant took the name: that tenant keeps resolving to its
+//! own.
+
+use super::*;
+use crate::infrastructure::errors::GatewayError;
+use crate::infrastructure::test_tokens::{
+    gateway_config_trusting_test_keys, now, sign_rs256, trusted_key, ACCEPTED_AUDIENCE,
+    TRUSTED_ISSUER,
+};
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const A: Option<&str> = Some("tenant-a");
+const B: Option<&str> = Some("tenant-b");
+const SYSTEM: Option<&str> = None;
+
+/// The orchestrator's operator token, bound to `tenant` when one is given.
+fn bearer(tenant: Option<&str>) -> String {
+    let mut claims = json!({
+        "iss": TRUSTED_ISSUER,
+        "aud": ACCEPTED_AUDIENCE,
+        "exp": now() + 3600,
+        "iat": now(),
+        "sub": "service-account-user-id",
+        "azp": "aegis-orchestrator",
+        "preferred_username": "service-account-aegis-orchestrator",
+        "aegis_role": "aegis:operator",
+    });
+    if let Some(tenant) = tenant {
+        claims["tenant_id"] = json!(tenant);
+    }
+    format!("Bearer {}", sign_rs256(trusted_key(), &claims))
+}
+
+struct Gateway {
+    app: Router,
+    state: AppState,
+    dir: std::path::PathBuf,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Gateway {
+    async fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("gw-name-ns-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let url = format!("sqlite://{}", dir.join("gateway.db").display());
+        let (state, _jti) = build_state(gateway_config_trusting_test_keys(&url))
+            .await
+            .expect("build state");
+        Self {
+            app: build_http_router(state.clone()),
+            state,
+            dir,
+        }
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        tenant: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", bearer(tenant))
+            .header("content-type", "application/json")
+            .body(match body {
+                Some(body) => Body::from(body.to_string()),
+                None => Body::empty(),
+            })
+            .expect("request");
+        let response = self.app.clone().oneshot(request).await.expect("oneshot");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn ok(
+        &self,
+        method: Method,
+        path: &str,
+        tenant: Option<&str>,
+        body: Option<Value>,
+    ) -> Value {
+        let (status, value) = self.call(method, path, tenant, body).await;
+        assert_eq!(status, StatusCode::OK, "{path} as {tenant:?}: {value}");
+        value
+    }
+
+    /// The entries of `path`'s list, as `tenant` sees it, whose name is `name`.
+    async fn listed(&self, path: &str, tenant: Option<&str>, name: &str) -> Vec<Value> {
+        let list = self.ok(Method::GET, path, tenant, None).await;
+        list.as_array()
+            .expect("a list")
+            .iter()
+            .filter(|item| item["name"] == name)
+            .cloned()
+            .collect()
+    }
+}
+
+fn spec_body(name: &str, host: &str) -> Value {
+    json!({
+        "name": name,
+        "base_url": format!("https://{host}.example.test"),
+        "source_url": format!("https://{host}.example.test/openapi.json"),
+        "inline_json": {"paths": {"/x": {"get": {"operationId": "getX"}}}},
+        "credential_path": {"HumanDelegated": {"target_service": host}},
+    })
+}
+
+fn workflow_body(name: &str, spec_id: &str, description: &str) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "input_schema": {"type": "object"},
+        "api_spec_id": spec_id,
+        "steps": [{
+            "name": "only",
+            "operation_id": "getX",
+            "body_template": "",
+            "extractors": {},
+            "on_error": "AbortWorkflow",
+        }],
+    })
+}
+
+fn cli_tool_body(name: &str, image: &str) -> Value {
+    json!({
+        "name": name,
+        "description": format!("{name} description"),
+        "docker_image": image,
+        "allowed_subcommands": ["run"],
+        "require_semantic_judge": false,
+        "default_timeout_seconds": 30,
+        "registry_credential_path": null,
+    })
+}
+
+fn context_body(name: &str, description: &str) -> Value {
+    json!({"name": name, "capabilities": [], "description": description})
+}
+
+#[tokio::test]
+async fn two_tenants_each_hold_a_cli_tool_of_the_same_name() {
+    let gw = Gateway::new().await;
+    gw.ok(
+        Method::POST,
+        "/v1/cli-tools",
+        A,
+        Some(cli_tool_body("deploy", "alpine:a")),
+    )
+    .await;
+    let (status, body) = gw
+        .call(
+            Method::POST,
+            "/v1/cli-tools",
+            B,
+            Some(cli_tool_body("deploy", "alpine:b")),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "tenant-b registering a name tenant-a also uses: {body}"
+    );
+
+    let a = gw.listed("/v1/cli-tools", A, "deploy").await;
+    let b = gw.listed("/v1/cli-tools", B, "deploy").await;
+    assert_eq!(a.len(), 1, "tenant-a sees one 'deploy': {a:?}");
+    assert_eq!(b.len(), 1, "tenant-b sees one 'deploy': {b:?}");
+    assert_eq!(a[0]["docker_image"], "alpine:a");
+    assert_eq!(b[0]["docker_image"], "alpine:b");
+
+    gw.ok(Method::DELETE, "/v1/cli-tools/deploy", B, None).await;
+    assert!(
+        gw.listed("/v1/cli-tools", B, "deploy").await.is_empty(),
+        "tenant-b's tool is gone"
+    );
+    let a = gw.listed("/v1/cli-tools", A, "deploy").await;
+    assert_eq!(a.len(), 1, "tenant-b's delete left tenant-a's tool: {a:?}");
+    assert_eq!(a[0]["docker_image"], "alpine:a");
+}
+
+#[tokio::test]
+async fn two_tenants_each_hold_a_security_context_of_the_same_name() {
+    let gw = Gateway::new().await;
+    gw.ok(
+        Method::POST,
+        "/v1/security-contexts",
+        A,
+        Some(context_body("ci", "a's")),
+    )
+    .await;
+    gw.ok(
+        Method::POST,
+        "/v1/security-contexts",
+        B,
+        Some(context_body("ci", "b's")),
+    )
+    .await;
+
+    let a = gw
+        .ok(Method::GET, "/v1/security-contexts/ci", A, None)
+        .await;
+    let b = gw
+        .ok(Method::GET, "/v1/security-contexts/ci", B, None)
+        .await;
+    assert_eq!(a["description"], "a's", "tenant-a reads its own: {a}");
+    assert_eq!(b["description"], "b's", "tenant-b reads its own: {b}");
+    assert_eq!(gw.listed("/v1/security-contexts", A, "ci").await.len(), 1);
+    assert_eq!(gw.listed("/v1/security-contexts", B, "ci").await.len(), 1);
+}
+
+#[tokio::test]
+async fn two_tenants_each_hold_a_spec_and_a_workflow_of_the_same_name() {
+    let gw = Gateway::new().await;
+    let spec_a = gw
+        .ok(
+            Method::POST,
+            "/v1/specs",
+            A,
+            Some(spec_body("billing", "a")),
+        )
+        .await["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let (status, body) = gw
+        .call(
+            Method::POST,
+            "/v1/specs",
+            B,
+            Some(spec_body("billing", "b")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "tenant-b's spec 'billing': {body}");
+    let spec_b = body["id"].as_str().expect("id").to_string();
+    assert_ne!(spec_a, spec_b);
+
+    gw.ok(
+        Method::POST,
+        "/v1/workflows",
+        A,
+        Some(workflow_body("charge", &spec_a, "a's")),
+    )
+    .await;
+    let (status, body) = gw
+        .call(
+            Method::POST,
+            "/v1/workflows",
+            B,
+            Some(workflow_body("charge", &spec_b, "b's")),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "tenant-b's workflow 'charge': {body}"
+    );
+
+    for (tenant, description) in [(A, "a's"), (B, "b's")] {
+        let specs = gw.listed("/v1/specs", tenant, "billing").await;
+        assert_eq!(specs.len(), 1, "{tenant:?} sees one 'billing': {specs:?}");
+        let workflows = gw.listed("/v1/workflows", tenant, "charge").await;
+        assert_eq!(
+            workflows.len(),
+            1,
+            "{tenant:?} sees one 'charge': {workflows:?}"
+        );
+        assert_eq!(workflows[0]["description"], description);
+    }
+}
+
+/// Within one namespace a name is still unique, and a second registration
+/// under it is answered as taken (409), never as a database failure.
+#[tokio::test]
+async fn a_name_is_unique_within_its_own_tenant() {
+    let gw = Gateway::new().await;
+    let spec = gw
+        .ok(
+            Method::POST,
+            "/v1/specs",
+            A,
+            Some(spec_body("billing", "a1")),
+        )
+        .await["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let (status, body) = gw
+        .call(
+            Method::POST,
+            "/v1/specs",
+            A,
+            Some(spec_body("billing", "a2")),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a second spec 'billing' in tenant-a: {body}"
+    );
+
+    gw.ok(
+        Method::POST,
+        "/v1/workflows",
+        A,
+        Some(workflow_body("charge", &spec, "first")),
+    )
+    .await;
+    let (status, body) = gw
+        .call(
+            Method::POST,
+            "/v1/workflows",
+            A,
+            Some(workflow_body("charge", &spec, "second")),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a second workflow 'charge' in tenant-a: {body}"
+    );
+}
+
+/// The system operator's namespace is never blocked by a tenant's: a global
+/// registration may take a name a tenant already uses, and that tenant keeps
+/// its own, in its list and by name.
+#[tokio::test]
+async fn a_global_may_take_a_name_a_tenant_uses_and_the_tenant_keeps_its_own() {
+    let gw = Gateway::new().await;
+    gw.ok(
+        Method::POST,
+        "/v1/cli-tools",
+        A,
+        Some(cli_tool_body("lint", "alpine:a")),
+    )
+    .await;
+    let (status, body) = gw
+        .call(
+            Method::POST,
+            "/v1/cli-tools",
+            SYSTEM,
+            Some(cli_tool_body("lint", "alpine:sys")),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a global 'lint' beside tenant-a's: {body}"
+    );
+
+    let a = gw.listed("/v1/cli-tools", A, "lint").await;
+    assert_eq!(a.len(), 1, "tenant-a sees its own 'lint' only: {a:?}");
+    assert_eq!(a[0]["docker_image"], "alpine:a");
+    let b = gw.listed("/v1/cli-tools", B, "lint").await;
+    assert_eq!(b.len(), 1, "tenant-b sees the global 'lint': {b:?}");
+    assert_eq!(b[0]["docker_image"], "alpine:sys");
+    let system = gw.listed("/v1/cli-tools", SYSTEM, "lint").await;
+    assert_eq!(system.len(), 1, "the system sees the global: {system:?}");
+    assert_eq!(system[0]["docker_image"], "alpine:sys");
+
+    gw.ok(
+        Method::POST,
+        "/v1/security-contexts",
+        A,
+        Some(context_body("audit", "a's")),
+    )
+    .await;
+    gw.ok(
+        Method::POST,
+        "/v1/security-contexts",
+        SYSTEM,
+        Some(context_body("audit", "global")),
+    )
+    .await;
+    let a = gw
+        .ok(Method::GET, "/v1/security-contexts/audit", A, None)
+        .await;
+    assert_eq!(a["description"], "a's", "tenant-a resolves its own: {a}");
+    let b = gw
+        .ok(Method::GET, "/v1/security-contexts/audit", B, None)
+        .await;
+    assert_eq!(
+        b["description"], "global",
+        "tenant-b resolves the global: {b}"
+    );
+}
+
+/// A system-internal invocation resolves names among the global
+/// registrations only: a tenant's workflow is never reached from it.
+#[tokio::test]
+async fn an_internal_invocation_does_not_reach_a_tenants_workflow() {
+    let gw = Gateway::new().await;
+    let spec = gw
+        .ok(Method::POST, "/v1/specs", A, Some(spec_body("svc", "a")))
+        .await["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    gw.ok(
+        Method::POST,
+        "/v1/workflows",
+        A,
+        Some(workflow_body("wf-a", &spec, "a's")),
+    )
+    .await;
+
+    let result = gw
+        .state
+        .invocation_service
+        .invoke_internal("exec-internal", "wf-a", json!({}), None)
+        .await;
+    assert!(
+        matches!(result, Err(GatewayError::NotFound(_))),
+        "the internal path reached tenant-a's workflow: {result:?}"
+    );
+}

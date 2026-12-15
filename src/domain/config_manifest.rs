@@ -457,6 +457,11 @@ impl SealGatewayConfigManifest {
         if self.spec.database.url.trim().is_empty() {
             anyhow::bail!("spec.database.url cannot be empty");
         }
+        if self.spec.auth.disabled && !cfg!(feature = "dev-auth-disabled") {
+            anyhow::bail!(
+                "spec.auth.disabled (SEAL_GATEWAY_AUTH_DISABLED) would let anyone call every operator route; only a development build, with the cargo feature dev-auth-disabled, may start with authentication off"
+            );
+        }
         if !self.spec.auth.disabled && self.spec.auth.operator_jwks_uri.trim().is_empty() {
             anyhow::bail!("spec.auth.operator_jwks_uri is required when auth is enabled");
         }
@@ -601,6 +606,26 @@ spec:
             serde_norway::from_str(yaml).expect("parse manifest");
         assert_eq!(manifest.kind, "SealGatewayConfig");
         assert_eq!(manifest.metadata.name, "test-gateway");
+    }
+
+    /// **A gateway refuses to start with operator authentication off**,
+    /// unless it was built for development with the `dev-auth-disabled`
+    /// feature. With `spec.auth.disabled` (or `SEAL_GATEWAY_AUTH_DISABLED`)
+    /// every operator route answered anyone, as an anonymous caller with no
+    /// tenant; one stray environment variable in production did that.
+    #[cfg(not(feature = "dev-auth-disabled"))]
+    #[test]
+    fn refuses_to_start_with_authentication_off_outside_a_development_build() {
+        let mut manifest = manifest_without("none");
+        assert!(manifest.validate().is_ok(), "authentication on must start");
+        manifest.spec.auth.disabled = true;
+        let refused = manifest
+            .validate()
+            .expect_err("a production build started with authentication off");
+        assert!(
+            refused.to_string().contains("dev-auth-disabled"),
+            "the refusal names how to turn authentication off for development: {refused}"
+        );
     }
 
     const TOKEN_CLAIM_KEYS: [&str; 4] = [

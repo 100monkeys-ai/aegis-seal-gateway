@@ -48,6 +48,8 @@ use crate::presentation::control_plane::{
         ApiExplorerRequest,
         CredentialResolutionPath,
         crate::domain::CliToolCredential,
+        crate::domain::CliEgress,
+        crate::domain::CliEgressMode,
         CredentialRef,
         WorkflowStep,
         StepErrorPolicy,

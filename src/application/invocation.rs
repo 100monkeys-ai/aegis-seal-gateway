@@ -59,6 +59,17 @@ pub struct InternalCaller {
     pub identity_kind: crate::infrastructure::auth::IdentityKind,
 }
 
+/// What an internal CLI call carries beyond its tool and arguments.
+#[derive(Debug, Default)]
+pub struct CliCallOptions {
+    /// The tool's tenant secret, sealed to the gateway (ADR-167 D11.2).
+    pub sealed_credential: Option<crate::infrastructure::credential_seal::SealedCredential>,
+    /// The security context the call runs under, the run's own, resolved
+    /// in the tenant it acts for (ADR-167 D11.3); empty: the gateway's
+    /// global `internal` context.
+    pub security_context: String,
+}
+
 impl InternalCaller {
     /// The tenant a call acts for, from the tenant the request names and
     /// the verified caller (ADR-100): naming none, or its own, the caller
@@ -388,15 +399,35 @@ impl InvocationService {
         args: Value,
         zaru_user_token: Option<&str>,
         caller: &InternalCaller,
-        sealed_credential: Option<crate::infrastructure::credential_seal::SealedCredential>,
+        options: CliCallOptions,
     ) -> Result<Value, GatewayError> {
-        let security_context = self
-            .security_contexts
-            .find_by_name(None, "internal")
-            .await?
-            .ok_or_else(|| {
-                GatewayError::Internal("missing required security context 'internal'".to_string())
-            })?;
+        let CliCallOptions {
+            sealed_credential,
+            security_context,
+        } = options;
+        // The call runs under the security context it names, the run's own,
+        // resolved in the tenant it acts for (ADR-167 D11.3); a call that
+        // names none, under the gateway's global `internal` context.
+        let security_context = if security_context.is_empty() {
+            self.security_contexts
+                .find_by_name(None, "internal")
+                .await?
+                .ok_or_else(|| {
+                    GatewayError::Internal(
+                        "missing required security context 'internal'".to_string(),
+                    )
+                })?
+        } else {
+            self.security_contexts
+                .find_by_name(caller.tenant.as_deref(), &security_context)
+                .await?
+                .ok_or_else(|| {
+                    GatewayError::refused(
+                        crate::infrastructure::errors::RefusalCode::NotFound,
+                        format!("security context '{security_context}' not found"),
+                    )
+                })?
+        };
         // Evaluate the security context against the tool call (ADR-088 A1)
         security_context.evaluate(tool_name, &args)?;
 
@@ -442,7 +473,7 @@ impl InvocationService {
             self.cli_engine
                 .invoke(CliInvocation {
                     execution_id: execution_id.to_string(),
-                    security_context: "internal".to_string(),
+                    security_context: security_context.name.clone(),
                     cli_egress: security_context.cli_egress,
                     tool_name: tool_name.to_string(),
                     command,

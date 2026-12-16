@@ -337,7 +337,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                     Some(req.zaru_user_token.as_str())
                 },
                 &caller,
-                None,
+                Default::default(),
             )
             .await
             .map_err(internal)?;
@@ -392,12 +392,15 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                 args,
                 None,
                 &caller,
-                req.sealed_credential.map(|sealed| {
-                    crate::infrastructure::credential_seal::SealedCredential {
-                        enc: sealed.enc,
-                        ciphertext: sealed.ciphertext,
-                    }
-                }),
+                crate::application::CliCallOptions {
+                    sealed_credential: req.sealed_credential.map(|sealed| {
+                        crate::infrastructure::credential_seal::SealedCredential {
+                            enc: sealed.enc,
+                            ciphertext: sealed.ciphertext,
+                        }
+                    }),
+                    security_context: req.security_context,
+                },
             )
             .await
             .map_err(internal)?;

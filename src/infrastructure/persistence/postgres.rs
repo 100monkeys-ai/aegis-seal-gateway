@@ -305,8 +305,8 @@ impl EphemeralCliToolRepository for PostgresStore {
         tool.validate()?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"INSERT INTO cli_tools
-            (name, description, docker_image, allowed_subcommands, require_semantic_judge, default_timeout_seconds, registry_credential_path, credential, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            (name, description, docker_image, allowed_subcommands, require_semantic_judge, default_timeout_seconds, registry_credential_path, credential, egress_hosts, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT {} DO UPDATE SET
               description = EXCLUDED.description,
               docker_image = EXCLUDED.docker_image,
@@ -314,7 +314,8 @@ impl EphemeralCliToolRepository for PostgresStore {
               require_semantic_judge = EXCLUDED.require_semantic_judge,
               default_timeout_seconds = EXCLUDED.default_timeout_seconds,
               registry_credential_path = EXCLUDED.registry_credential_path,
-              credential = EXCLUDED.credential"#,
+              credential = EXCLUDED.credential,
+              egress_hosts = EXCLUDED.egress_hosts"#,
             name_conflict_target(tool.tenant_id.as_deref())
         )))
         .bind(tool.name)
@@ -329,6 +330,7 @@ impl EphemeralCliToolRepository for PostgresStore {
                 .transpose()?,
         )
         .bind(tool.credential.map(|v| serde_json::to_string(&v)).transpose()?)
+        .bind(serde_json::to_string(&tool.egress_hosts)?)
         .bind(tool.tenant_id)
         .execute(&self.pool)
         .await?;
@@ -341,7 +343,7 @@ impl EphemeralCliToolRepository for PostgresStore {
         name: &str,
     ) -> Result<Option<EphemeralCliTool>, GatewayError> {
         let row = sqlx::query(
-            "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge,default_timeout_seconds,registry_credential_path,credential,tenant_id FROM cli_tools WHERE name=$1 AND (tenant_id=$2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
+            "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge,default_timeout_seconds,registry_credential_path,credential,egress_hosts,tenant_id FROM cli_tools WHERE name=$1 AND (tenant_id=$2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
         )
         .bind(name)
         .bind(tenant)
@@ -355,7 +357,7 @@ impl EphemeralCliToolRepository for PostgresStore {
         tenant_id: Option<&str>,
     ) -> Result<Vec<EphemeralCliToolSummary>, GatewayError> {
         let rows = sqlx::query(
-            "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge FROM cli_tools WHERE tenant_id=$1 OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM cli_tools own WHERE own.tenant_id=$1 AND own.name=cli_tools.name)) ORDER BY name",
+            "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge,egress_hosts FROM cli_tools WHERE tenant_id=$1 OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM cli_tools own WHERE own.tenant_id=$1 AND own.name=cli_tools.name)) ORDER BY name",
         )
         .bind(tenant_id)
         .fetch_all(&self.pool)
@@ -363,7 +365,7 @@ impl EphemeralCliToolRepository for PostgresStore {
         rows.into_iter()
             .map(|row| {
                 Ok(EphemeralCliToolSummary {
-                    egress_hosts: Vec::new(),
+                    egress_hosts: serde_json::from_str(&row.try_get::<String, _>("egress_hosts")?)?,
                     name: row.try_get("name")?,
                     description: row.try_get("description")?,
                     docker_image: row.try_get("docker_image")?,
@@ -390,7 +392,7 @@ fn cli_tool_from_row(row: sqlx::postgres::PgRow) -> Result<EphemeralCliTool, Gat
     let registry_path: Option<String> = row.try_get("registry_credential_path")?;
     let credential: Option<String> = row.try_get("credential")?;
     Ok(EphemeralCliTool {
-        egress_hosts: Vec::new(),
+        egress_hosts: serde_json::from_str(&row.try_get::<String, _>("egress_hosts")?)?,
         name: row.try_get("name")?,
         description: row.try_get("description")?,
         docker_image: row.try_get("docker_image")?,
@@ -542,12 +544,13 @@ fn seal_session_from_pg_row(
 impl SecurityContextRepository for PostgresStore {
     async fn save(&self, context: SecurityContext) -> Result<(), GatewayError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            r#"INSERT INTO security_contexts(name, capabilities, deny_list, description, tenant_id)
-               VALUES ($1, $2, $3, $4, $5)
+            r#"INSERT INTO security_contexts(name, capabilities, deny_list, description, tenant_id, cli_egress)
+               VALUES ($1, $2, $3, $4, $5, $6)
                ON CONFLICT {} DO UPDATE SET
                  capabilities = EXCLUDED.capabilities,
                  deny_list = EXCLUDED.deny_list,
-                 description = EXCLUDED.description"#,
+                 description = EXCLUDED.description,
+                 cli_egress = EXCLUDED.cli_egress"#,
             name_conflict_target(context.tenant_id.as_deref())
         )))
         .bind(context.name)
@@ -555,6 +558,7 @@ impl SecurityContextRepository for PostgresStore {
         .bind(serde_json::to_string(&context.deny_list)?)
         .bind(context.description)
         .bind(context.tenant_id)
+        .bind(serde_json::to_string(&context.cli_egress)?)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -566,7 +570,7 @@ impl SecurityContextRepository for PostgresStore {
         name: &str,
     ) -> Result<Option<SecurityContext>, GatewayError> {
         let row = sqlx::query(
-            "SELECT name, capabilities, deny_list, description, tenant_id FROM security_contexts WHERE name = $1 AND (tenant_id=$2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
+            "SELECT name, capabilities, deny_list, description, tenant_id, cli_egress FROM security_contexts WHERE name = $1 AND (tenant_id=$2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
         )
         .bind(name)
         .bind(tenant)
@@ -574,7 +578,7 @@ impl SecurityContextRepository for PostgresStore {
         .await?;
         row.map(|r| {
             Ok(SecurityContext {
-                cli_egress: Default::default(),
+                cli_egress: serde_json::from_str(&r.try_get::<String, _>("cli_egress")?)?,
                 name: r.try_get("name")?,
                 capabilities: serde_json::from_str(&r.try_get::<String, _>("capabilities")?)?,
                 deny_list: serde_json::from_str(&r.try_get::<String, _>("deny_list")?)?,
@@ -590,7 +594,7 @@ impl SecurityContextRepository for PostgresStore {
         tenant_id: Option<&str>,
     ) -> Result<Vec<SecurityContext>, GatewayError> {
         let rows = sqlx::query(
-            "SELECT name, capabilities, deny_list, description, tenant_id FROM security_contexts WHERE tenant_id=$1 OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM security_contexts own WHERE own.tenant_id=$1 AND own.name=security_contexts.name)) ORDER BY name",
+            "SELECT name, capabilities, deny_list, description, tenant_id, cli_egress FROM security_contexts WHERE tenant_id=$1 OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM security_contexts own WHERE own.tenant_id=$1 AND own.name=security_contexts.name)) ORDER BY name",
         )
         .bind(tenant_id)
         .fetch_all(&self.pool)
@@ -598,7 +602,7 @@ impl SecurityContextRepository for PostgresStore {
         rows.into_iter()
             .map(|row| {
                 Ok(SecurityContext {
-                    cli_egress: Default::default(),
+                    cli_egress: serde_json::from_str(&row.try_get::<String, _>("cli_egress")?)?,
                     name: row.try_get("name")?,
                     capabilities: serde_json::from_str(&row.try_get::<String, _>("capabilities")?)?,
                     deny_list: serde_json::from_str(&row.try_get::<String, _>("deny_list")?)?,

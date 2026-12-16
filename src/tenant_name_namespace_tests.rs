@@ -447,7 +447,7 @@ async fn an_internal_invocation_does_not_reach_a_tenants_workflow() {
                 verified_tenant: None,
                 identity_kind: crate::infrastructure::auth::IdentityKind::ServiceAccount,
             },
-            None,
+            Default::default(),
         )
         .await;
     assert!(

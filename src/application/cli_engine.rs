@@ -26,6 +26,9 @@ pub struct CliEngine {
     nfs_server_host: String,
     nfs_port: u16,
     nfs_mount_port: u16,
+    /// The container network a tool that reaches the network runs on
+    /// (ADR-167 D11.3); `None` refuses such a tool.
+    egress_network: Option<String>,
     /// This process's key for credentials sealed to it (ADR-167 D11.2).
     credential_key: Arc<CredentialKey>,
 }
@@ -83,6 +86,7 @@ impl CliEngine {
             nfs_server_host: config.nfs_server_host,
             nfs_port: config.nfs_port,
             nfs_mount_port: config.nfs_mount_port,
+            egress_network: config.cli_egress_network,
             credential_key,
         }
     }
@@ -165,6 +169,7 @@ impl CliEngine {
         // D11.2). It lives in this value, zeroed on drop, and in the
         // container CLI's environment; never in an argument, a log, an event
         // or the answer.
+        let network = self.network_for(&tool, &invocation)?;
         let secret = self.open_credential(&tool, &invocation, tenant)?;
 
         let registry_for_logout = if let Some(path) = &tool.registry_credential_path {
@@ -226,7 +231,7 @@ impl CliEngine {
                     command: invocation.command.clone(),
                     args: invocation.args.clone(),
                     tenant_id: invocation.tenant_id.clone(),
-                    egress_hosts: Vec::new(),
+                    egress_hosts: tool.egress_hosts.clone(),
                     started_at: chrono::Utc::now(),
                 })?,
             )
@@ -236,7 +241,7 @@ impl CliEngine {
         cmd.arg("run")
             .arg("--rm")
             .arg("--network")
-            .arg("none")
+            .arg(network)
             .arg("--read-only")
             .arg("--security-opt")
             .arg("no-new-privileges")
@@ -349,6 +354,43 @@ impl CliEngine {
 }
 
 impl CliEngine {
+    /// The network the tool's container runs on (ADR-167 D11.3): none,
+    /// unless the tool declares the hosts it reaches and the call's security
+    /// context lets its tools reach the network; then the operator's CLI
+    /// egress network. A tool that reaches the network and may not, or has
+    /// no network to reach it by, is refused before anything runs.
+    fn network_for<'a>(
+        &'a self,
+        tool: &crate::domain::EphemeralCliTool,
+        invocation: &CliInvocation,
+    ) -> Result<&'a str, GatewayError> {
+        use crate::domain::CliEgressMode;
+        use crate::infrastructure::errors::RefusalCode;
+        if tool.egress_hosts.is_empty() {
+            return Ok("none");
+        }
+        if invocation.cli_egress.mode != CliEgressMode::Open {
+            return Err(GatewayError::refused(
+                    RefusalCode::EgressNotAllowed,
+                    format!(
+                        "CLI tool '{}' reaches {}, and security context '{}' lets its tools reach no network (cli_egress.mode is none).",
+                        tool.name,
+                        tool.egress_hosts.join(", "),
+                        invocation.security_context
+                    ),
+                ));
+        }
+        self.egress_network.as_deref().ok_or_else(|| {
+                GatewayError::refused(
+                    RefusalCode::EgressNotConfigured,
+                    format!(
+                        "CLI tool '{}' reaches the network, and this gateway has no CLI egress network (spec.cli.egress_network).",
+                        tool.name
+                    ),
+                )
+            })
+    }
+
     /// The tool's secret, as `(env, value)`, opened from the call's sealed
     /// credential; `None` for a tool that names none. Refused when a tool
     /// that names one gets none, when the value was sealed to another key or

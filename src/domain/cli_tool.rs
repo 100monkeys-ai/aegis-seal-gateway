@@ -86,6 +86,11 @@ impl EphemeralCliTool {
         if let Some(credential) = &self.credential {
             credential.validate()?;
         }
+        if let Some(host) = self.egress_hosts.iter().find(|host| !is_host_name(host)) {
+            return Err(GatewayError::Validation(format!(
+                "EphemeralCliTool.egress_hosts: '{host}' is not a host name; give a name such as api.cloudflare.com, with no scheme, port or path"
+            )));
+        }
         if self.name.trim().is_empty() {
             return Err(GatewayError::Validation(
                 "EphemeralCliTool.name cannot be empty".to_string(),
@@ -108,6 +113,20 @@ impl EphemeralCliTool {
         }
         Ok(())
     }
+}
+
+/// A DNS host name: dot-separated labels of ASCII letters, digits and '-',
+/// none empty, none starting or ending with '-'.
+fn is_host_name(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

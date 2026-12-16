@@ -1,5 +1,6 @@
 pub mod cli_engine;
 pub mod credential_resolver;
+pub mod egress_proxy_runner;
 pub mod explorer;
 pub mod invocation;
 pub mod native_tools;

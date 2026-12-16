@@ -188,6 +188,16 @@ pub struct GatewayCliConfig {
     /// D11.3). Unset: such a tool is refused before it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_network: Option<String>,
+    /// The internal network (created `--internal --disable-dns`) a CLI tool
+    /// that reaches the network is confined to, with its egress proxy
+    /// (ADR-167 D11.8). Unset: such a tool is refused before it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_internal_network: Option<String>,
+    /// The image the per-call egress proxy runs from: this gateway's own
+    /// image, run as `aegis-seal-gateway egress-proxy` (ADR-167 D11.8).
+    /// Unset: a tool that reaches the network is refused before it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_proxy_image: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,6 +281,8 @@ impl Default for GatewayCliConfig {
             nfs_port: default_nfs_port(),
             nfs_mount_port: default_nfs_mount_port(),
             egress_network: None,
+            egress_internal_network: None,
+            egress_proxy_image: None,
         }
     }
 }
@@ -501,6 +513,12 @@ impl SealGatewayConfigManifest {
         }
         if let Ok(value) = std::env::var("SEAL_GATEWAY_CLI_EGRESS_NETWORK") {
             self.spec.cli.egress_network = Some(value);
+        }
+        if let Ok(value) = std::env::var("SEAL_GATEWAY_CLI_EGRESS_INTERNAL_NETWORK") {
+            self.spec.cli.egress_internal_network = Some(value);
+        }
+        if let Ok(value) = std::env::var("SEAL_GATEWAY_CLI_EGRESS_PROXY_IMAGE") {
+            self.spec.cli.egress_proxy_image = Some(value);
         }
         if let Ok(value) = std::env::var("SEAL_GATEWAY_UI_ENABLED") {
             self.spec.ui.enabled = !value.eq_ignore_ascii_case("false");

@@ -56,6 +56,14 @@ type RepositoryBundle = (
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // The per-call CLI egress proxy (ADR-167 D11.8) runs from this image
+    // as `aegis-seal-gateway egress-proxy`: no configuration, no store, no
+    // credential, only the hosts it admits and the call's token.
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("egress-proxy") {
+        return infrastructure::egress_proxy::run_from_args(args.collect()).await;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();

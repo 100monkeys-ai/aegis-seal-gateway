@@ -82,6 +82,33 @@ pub enum GatewayEvent {
         duration_ms: u64,
         completed_at: DateTime<Utc>,
     },
+    /// The call's egress proxy let the tool reach `host` (ADR-167 D11.8).
+    CliToolEgressAllowed {
+        execution_id: String,
+        tool_name: String,
+        host: String,
+        port: u16,
+        decided_at: DateTime<Utc>,
+    },
+    /// The call's egress proxy refused the tool `host`, and why.
+    CliToolEgressDenied {
+        execution_id: String,
+        tool_name: String,
+        host: String,
+        port: u16,
+        reason: String,
+        decided_at: DateTime<Utc>,
+    },
+    /// What the call's egress proxy decided in all, including decisions
+    /// past its logging cap, which are counted and not logged one by one.
+    CliToolEgressSummary {
+        execution_id: String,
+        tool_name: String,
+        allowed: usize,
+        denied: usize,
+        unlogged: usize,
+        recorded_at: DateTime<Utc>,
+    },
     CliToolSemanticRejected {
         execution_id: String,
         tool_name: String,

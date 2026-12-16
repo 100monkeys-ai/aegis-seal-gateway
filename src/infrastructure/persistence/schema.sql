@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS security_contexts (
   deny_list TEXT NOT NULL DEFAULT '[]',
   description TEXT NOT NULL DEFAULT '',
   tenant_id TEXT,
-  cli_egress TEXT NOT NULL DEFAULT '{"mode":"none"}'
+  cli_egress TEXT NOT NULL DEFAULT '{"mode":"none"}',
+  source TEXT NOT NULL DEFAULT 'api'
 );
 
 -- A name is unique within one tenant's rows, and among the global rows

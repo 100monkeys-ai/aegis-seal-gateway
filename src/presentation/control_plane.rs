@@ -826,6 +826,7 @@ pub async fn upsert_security_context(
     state
         .security_contexts
         .save(SecurityContext {
+            source: Default::default(),
             cli_egress: req.cli_egress,
             name: req.name,
             capabilities: req.capabilities,

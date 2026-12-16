@@ -156,6 +156,9 @@ pub trait SecurityContextRepository: Send + Sync {
         &self,
         tenant_id: Option<&str>,
     ) -> Result<Vec<SecurityContext>, GatewayError>;
+    /// Remove the context `name` in `tenant`'s namespace (`None`: the
+    /// global one), if there is one.
+    async fn delete(&self, tenant: Option<&str>, name: &str) -> Result<(), GatewayError>;
 }
 
 #[async_trait]

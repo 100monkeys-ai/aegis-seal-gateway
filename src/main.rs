@@ -249,6 +249,11 @@ async fn build_state_dialling(
             security_contexts.save(context).await?;
         }
     }
+    infrastructure::security_contexts::sync_declared_security_contexts(
+        security_contexts.as_ref(),
+        &config.security_contexts,
+    )
+    .await?;
 
     // Made per process and never stored: a value sealed to an earlier
     // process's key is refused CREDENTIAL_KEY_STALE, and the sealer fetches

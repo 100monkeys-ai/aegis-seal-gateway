@@ -387,6 +387,7 @@ impl InvocationService {
         args: Value,
         zaru_user_token: Option<&str>,
         caller: &InternalCaller,
+        sealed_credential: Option<crate::infrastructure::credential_seal::SealedCredential>,
     ) -> Result<Value, GatewayError> {
         let security_context = self
             .security_contexts
@@ -452,7 +453,7 @@ impl InvocationService {
                     // against the verified caller, as for a SEAL call.
                     authenticated_tenant: caller.verified_tenant.clone(),
                     authenticated_identity_kind: caller.identity_kind,
-                    sealed_credential: None,
+                    sealed_credential,
                 })
                 .await
         } else {

@@ -337,6 +337,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                     Some(req.zaru_user_token.as_str())
                 },
                 &caller,
+                None,
             )
             .await
             .map_err(internal)?;
@@ -372,6 +373,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                     "volume_id": mount.volume_id,
                     "mount_path": mount.mount_path,
                     "read_only": mount.read_only,
+                    "remote_path": mount.remote_path,
                 })
             })
             .collect::<Vec<Value>>();
@@ -384,7 +386,19 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
         let result = self
             .state
             .invocation_service
-            .invoke_internal(&req.execution_id, &req.tool_name, args, None, &caller)
+            .invoke_internal(
+                &req.execution_id,
+                &req.tool_name,
+                args,
+                None,
+                &caller,
+                req.sealed_credential.map(|sealed| {
+                    crate::infrastructure::credential_seal::SealedCredential {
+                        enc: sealed.enc,
+                        ciphertext: sealed.ciphertext,
+                    }
+                }),
+            )
             .await
             .map_err(internal)?;
 
@@ -1031,6 +1045,94 @@ mod invocation_tests {
         );
         assert!(body["acting"]["workflow_id"].is_null());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The orchestrator's `InvokeCli` carries a tool's tenant secret sealed
+    /// to the gateway (ADR-167 D11.2), and it reaches the tool's container,
+    /// not the answer. The container CLI is a stand-in that records the
+    /// variable and prints it.
+    #[tokio::test]
+    async fn invoke_cli_hands_the_sealed_secret_to_the_tools_container() {
+        use crate::domain::{CliToolCredential, EphemeralCliTool};
+        use crate::infrastructure::credential_seal::{seal, CallBinding};
+        use std::os::unix::fs::PermissionsExt;
+        const CANARY: &str = "canary-grpc-0b1d";
+
+        let dir = std::env::temp_dir().join(format!("gw-grpc-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let cli = dir.join("container-cli");
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$DEPLOY_TOKEN\" > '{d}/env'\necho \"token $DEPLOY_TOKEN\"\n",
+                d = dir.display()
+            ),
+        )
+        .expect("stand-in");
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let url = format!("sqlite://{}", dir.join("gateway.db").display());
+        let mut config = gateway_config_trusting_test_keys(&url);
+        config.container_cli = cli.display().to_string();
+        let (state, _jti) = crate::build_state(config).await.expect("build state");
+        state
+            .cli_tools
+            .save(EphemeralCliTool {
+                name: "deploy".to_string(),
+                description: "deploy".to_string(),
+                docker_image: "example/deploy@sha256:00".to_string(),
+                allowed_subcommands: vec!["run".to_string()],
+                require_semantic_judge: false,
+                default_timeout_seconds: 30,
+                registry_credential_path: None,
+                credential: Some(CliToolCredential::TenantSecret {
+                    path: "deploy".to_string(),
+                    field: "token".to_string(),
+                    env: "DEPLOY_TOKEN".to_string(),
+                }),
+                tenant_id: Some("tenant-a".to_string()),
+            })
+            .await
+            .expect("register");
+        let sealed = seal(
+            &state.credential_key.published(),
+            CallBinding {
+                execution_id: "exec-1",
+                tool_name: "deploy",
+                tenant_id: "tenant-a",
+            },
+            CANARY,
+        )
+        .expect("seal");
+        let service = GatewayGrpcService::new(state);
+
+        let answer = service
+            .invoke_cli(operator_request(proto::InvokeCliRequest {
+                execution_id: "exec-1".to_string(),
+                tool_name: "deploy".to_string(),
+                subcommand: "run".to_string(),
+                fsal_mounts: vec![proto::FsalMount {
+                    volume_id: "vol-1".to_string(),
+                    mount_path: "/workspace".to_string(),
+                    read_only: true,
+                    remote_path: "/exec-1/vol-1".to_string(),
+                }],
+                tenant_id: "tenant-a".to_string(),
+                sealed_credential: Some(proto::SealedCredential {
+                    enc: sealed.enc,
+                    ciphertext: sealed.ciphertext,
+                }),
+                ..Default::default()
+            }))
+            .await;
+        let env = std::fs::read_to_string(dir.join("env")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        let answer = answer.expect("the tool runs").into_inner();
+        assert_eq!(env, CANARY, "the container did not get the secret");
+        assert!(
+            !answer.stdout.contains(CANARY),
+            "the secret is in the answer"
+        );
+        assert!(answer.stdout.contains("[REDACTED]"), "{}", answer.stdout);
     }
 
     #[test]

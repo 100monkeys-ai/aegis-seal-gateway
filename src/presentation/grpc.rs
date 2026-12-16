@@ -304,6 +304,20 @@ impl proto::tool_workflow_service_server::ToolWorkflowService for GatewayGrpcSer
 
 #[tonic::async_trait]
 impl proto::gateway_invocation_service_server::GatewayInvocationService for GatewayGrpcService {
+    async fn list_security_contexts(
+        &self,
+        _request: Request<proto::ListSecurityContextsRequest>,
+    ) -> Result<Response<proto::ListSecurityContextsResponse>, Status> {
+        Err(Status::unimplemented("ListSecurityContexts"))
+    }
+
+    async fn get_security_context(
+        &self,
+        _request: Request<proto::GetSecurityContextRequest>,
+    ) -> Result<Response<proto::GetSecurityContextResponse>, Status> {
+        Err(Status::unimplemented("GetSecurityContext"))
+    }
+
     async fn invoke_workflow(
         &self,
         request: Request<proto::InvokeWorkflowRequest>,
@@ -1301,3 +1315,7 @@ mod invocation_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "grpc_security_context_tests.rs"]
+mod security_context_tests;

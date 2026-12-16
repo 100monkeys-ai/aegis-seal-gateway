@@ -44,8 +44,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          # ADR-167 D11.3 security_context contract on main (aegis-proto PR 39).
-          ref: c0bcf3e7efb3eae74f501cc6243bf985662d0755
+          # the security-context read RPCs on main (aegis-proto PR 40).
+          ref: 831f25947402ddd1dcdc8fe77836834027871a51
           path: aegis-proto
 
       - name: Install Rust toolchain

@@ -306,16 +306,57 @@ impl proto::tool_workflow_service_server::ToolWorkflowService for GatewayGrpcSer
 impl proto::gateway_invocation_service_server::GatewayInvocationService for GatewayGrpcService {
     async fn list_security_contexts(
         &self,
-        _request: Request<proto::ListSecurityContextsRequest>,
+        request: Request<proto::ListSecurityContextsRequest>,
     ) -> Result<Response<proto::ListSecurityContextsResponse>, Status> {
-        Err(Status::unimplemented("ListSecurityContexts"))
+        let (verified_tenant, identity_kind) =
+            self.require_operator_metadata(request.metadata()).await?;
+        let req = request.into_inner();
+        let caller = acting_caller(&req.tenant_id, verified_tenant, identity_kind)?;
+        let tenant = caller.tenant.as_deref();
+        let tools = self.cli_tools_for(tenant).await?;
+        let contexts = self
+            .state
+            .security_contexts
+            .list_for_tenant(tenant)
+            .await
+            .map_err(internal)?
+            .into_iter()
+            .filter(|context| {
+                crate::presentation::tenant_scope::reach(tenant, context.tenant_id.as_deref())
+                    != crate::presentation::tenant_scope::Reach::None
+            })
+            .map(|context| security_context_view(&context, &tools))
+            .collect();
+        Ok(Response::new(proto::ListSecurityContextsResponse {
+            contexts,
+        }))
     }
 
     async fn get_security_context(
         &self,
-        _request: Request<proto::GetSecurityContextRequest>,
+        request: Request<proto::GetSecurityContextRequest>,
     ) -> Result<Response<proto::GetSecurityContextResponse>, Status> {
-        Err(Status::unimplemented("GetSecurityContext"))
+        let (verified_tenant, identity_kind) =
+            self.require_operator_metadata(request.metadata()).await?;
+        let req = request.into_inner();
+        let caller = acting_caller(&req.tenant_id, verified_tenant, identity_kind)?;
+        let tenant = caller.tenant.as_deref();
+        // Another tenant's context answers as one that does not exist.
+        let context = self
+            .state
+            .security_contexts
+            .find_by_name(tenant, &req.name)
+            .await
+            .map_err(internal)?
+            .filter(|context| {
+                crate::presentation::tenant_scope::reach(tenant, context.tenant_id.as_deref())
+                    != crate::presentation::tenant_scope::Reach::None
+            })
+            .ok_or_else(|| Status::not_found(format!("no security context '{}'", req.name)))?;
+        let tools = self.cli_tools_for(tenant).await?;
+        Ok(Response::new(proto::GetSecurityContextResponse {
+            context: Some(security_context_view(&context, &tools)),
+        }))
     }
 
     async fn invoke_workflow(
@@ -751,6 +792,103 @@ fn invalid(err: crate::infrastructure::errors::GatewayError) -> Status {
 /// The caller an invocation RPC acts for (ADR-100): the tenant the request
 /// names, held to the verified operator token; refused when the caller may
 /// not act for it.
+impl GatewayGrpcService {
+    /// The CLI tools `tenant` can see: its own and the global ones.
+    async fn cli_tools_for(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<crate::domain::EphemeralCliToolSummary>, Status> {
+        self.state
+            .cli_tools
+            .list_for_tenant(tenant)
+            .await
+            .map_err(internal)
+    }
+}
+
+/// A security context as a tenant may read it, built field by field: no
+/// stored model is serialized whole, and no tool's credential, nor where it
+/// is kept, is read at all.
+fn security_context_view(
+    context: &crate::domain::SecurityContext,
+    tools: &[crate::domain::EphemeralCliToolSummary],
+) -> proto::SecurityContextView {
+    use crate::domain::{CliEgressMode, SecurityContextSource};
+    let global = context.tenant_id.is_none();
+    let source = match context.source {
+        SecurityContextSource::Config => "config",
+        SecurityContextSource::Api
+            if global
+                && crate::infrastructure::security_contexts::default_security_contexts()
+                    .iter()
+                    .any(|builtin| builtin.name == context.name) =>
+        {
+            "builtin"
+        }
+        SecurityContextSource::Api => "api",
+    };
+    let open = context.cli_egress.mode == CliEgressMode::Open;
+    let admits = |name: &str| {
+        !context
+            .deny_list
+            .iter()
+            .any(|pattern| crate::domain::security_context::matches_pattern(pattern, name))
+            && context
+                .capabilities
+                .iter()
+                .any(|capability| capability.matches_tool_name(name))
+    };
+    proto::SecurityContextView {
+        name: context.name.clone(),
+        description: context.description.clone(),
+        source: source.to_string(),
+        read_only: global,
+        capabilities: context
+            .capabilities
+            .iter()
+            .map(|capability| proto::CapabilityView {
+                tool_pattern: capability.tool_pattern.clone(),
+                path_allowlist: capability
+                    .path_allowlist
+                    .iter()
+                    .flatten()
+                    .map(|path| path.display().to_string())
+                    .collect(),
+                command_allowlist: capability.command_allowlist.clone().unwrap_or_default(),
+                subcommand_allowlist: capability
+                    .subcommand_allowlist
+                    .iter()
+                    .flatten()
+                    .map(|(command, subcommands)| {
+                        (
+                            command.clone(),
+                            proto::SubcommandList {
+                                subcommands: subcommands.clone(),
+                            },
+                        )
+                    })
+                    .collect(),
+                domain_allowlist: capability.domain_allowlist.clone().unwrap_or_default(),
+                max_response_size: capability.max_response_size.unwrap_or(0),
+            })
+            .collect(),
+        deny_list: context.deny_list.clone(),
+        cli_egress: if open { "open" } else { "none" }.to_string(),
+        cli_tools: if open {
+            tools
+                .iter()
+                .filter(|tool| !tool.egress_hosts.is_empty() && admits(&tool.name))
+                .map(|tool| proto::CliToolEgressView {
+                    name: tool.name.clone(),
+                    egress_hosts: tool.egress_hosts.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
 fn acting_caller(
     requested_tenant: &str,
     verified_tenant: Option<String>,

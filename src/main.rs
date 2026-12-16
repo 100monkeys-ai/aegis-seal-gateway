@@ -753,6 +753,23 @@ mod operator_plane_tests {
                 .list_tools(request(proto::ListToolsRequest::default(), caller))
                 .await
                 .map(|_| ()),
+            "ListSecurityContexts" => service
+                .list_security_contexts(request(
+                    proto::ListSecurityContextsRequest::default(),
+                    caller,
+                ))
+                .await
+                .map(|_| ()),
+            "GetSecurityContext" => service
+                .get_security_context(request(
+                    proto::GetSecurityContextRequest {
+                        name: "aegis-system-default".to_string(),
+                        ..Default::default()
+                    },
+                    caller,
+                ))
+                .await
+                .map(|_| ()),
             _ => return None,
         })
     }

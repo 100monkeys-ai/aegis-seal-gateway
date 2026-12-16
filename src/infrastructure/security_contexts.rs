@@ -90,11 +90,20 @@ pub fn default_security_contexts() -> Vec<SecurityContext> {
 pub fn declared_security_contexts(
     declared: &[GatewaySecurityContextConfig],
 ) -> Result<Vec<SecurityContext>, String> {
+    let built_in: Vec<String> = default_security_contexts()
+        .into_iter()
+        .map(|context| context.name)
+        .collect();
     let mut contexts: Vec<SecurityContext> = Vec::new();
     for entry in declared {
         let name = entry.name.trim();
         if name.is_empty() {
             return Err("a declared context has no name".to_string());
+        }
+        if built_in.iter().any(|known| known == name) {
+            return Err(format!(
+                "'{name}' is a built-in security context; declare it under another name"
+            ));
         }
         if contexts.iter().any(|known| known.name == name) {
             return Err(format!("'{name}' is declared twice"));
@@ -121,6 +130,13 @@ pub async fn sync_declared_security_contexts(
 ) -> Result<(), GatewayError> {
     for context in declared {
         repository.save(context.clone()).await?;
+    }
+    for stored in repository.list_for_tenant(None).await? {
+        if stored.source == SecurityContextSource::Config
+            && !declared.iter().any(|context| context.name == stored.name)
+        {
+            repository.delete(None, &stored.name).await?;
+        }
     }
     Ok(())
 }

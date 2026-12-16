@@ -758,6 +758,7 @@ mod tests {
                     docker_image: tool.docker_image.clone(),
                     allowed_subcommands: tool.allowed_subcommands.clone(),
                     require_semantic_judge: tool.require_semantic_judge,
+                    credential: tool.credential.clone(),
                 })
                 .collect())
         }
@@ -980,12 +981,10 @@ mod tests {
         // here. Other downstream errors (e.g. failing to spawn a container
         // in the unit-test environment) are acceptable for this regression
         // — we only care that the delegation gate let the call through.
-        match &result {
-            Err(GatewayError::Forbidden) => {
-                panic!("service-account delegation must NOT be rejected as Forbidden")
-            }
-            _ => {}
-        }
+        assert!(
+            !matches!(result, Err(GatewayError::Forbidden)),
+            "service-account delegation must NOT be rejected as Forbidden"
+        );
     }
 
     /// Regression: when `invocation.tenant_id` matches the authenticated
@@ -1004,12 +1003,10 @@ mod tests {
             ))
             .await;
 
-        match &result {
-            Err(GatewayError::Forbidden) => {
-                panic!("matching tenant arg must NOT be rejected as Forbidden")
-            }
-            _ => {}
-        }
+        assert!(
+            !matches!(result, Err(GatewayError::Forbidden)),
+            "matching tenant arg must NOT be rejected as Forbidden"
+        );
     }
 }
 

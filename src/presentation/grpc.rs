@@ -3,7 +3,7 @@ use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
 
 use crate::application::ApiExplorerRequest;
-use crate::domain::{StepErrorPolicy, ToolWorkflow, WorkflowStep};
+use crate::domain::{CliToolCredential, StepErrorPolicy, ToolWorkflow, WorkflowStep};
 use crate::infrastructure::auth::{verify_operator_token, IdentityKind};
 use crate::infrastructure::errors::{
     GatewayError, RefusalCode, REFUSAL_CODE_METADATA, RETRY_AFTER_METADATA,
@@ -566,6 +566,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                 input_schema_json: tool.input_schema.to_string(),
                 tags: vec!["mcp".to_string(), tool.server],
                 category: "external".to_string(),
+                tenant_secret: None,
             });
         let workflows = self
             .state
@@ -583,6 +584,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                     input_schema_json,
                     tags: vec!["workflow".to_string()],
                     category: "external".to_string(),
+                    tenant_secret: None,
                 }
             });
 
@@ -615,6 +617,11 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                 if t.require_semantic_judge {
                     tags.push("judged".to_string());
                 }
+                let tenant_secret = t.credential.map(|credential| match credential {
+                    CliToolCredential::TenantSecret { path, field, .. } => {
+                        proto::TenantSecretRef { path, field }
+                    }
+                });
                 proto::ToolSummary {
                     name: t.name,
                     description: t.description,
@@ -622,6 +629,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                     input_schema_json,
                     tags,
                     category: "external".to_string(),
+                    tenant_secret,
                 }
             });
 
@@ -637,6 +645,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                     input_schema_json,
                     tags: vec!["native".to_string(), "volume".to_string()],
                     category: "internal".to_string(),
+                    tenant_secret: None,
                 }
             });
 

@@ -383,7 +383,7 @@ impl EphemeralCliToolRepository for SqliteStore {
         tenant_id: Option<&str>,
     ) -> Result<Vec<EphemeralCliToolSummary>, GatewayError> {
         let rows = sqlx::query(
-            "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge,egress_hosts FROM cli_tools WHERE tenant_id=?1 OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM cli_tools own WHERE own.tenant_id=?1 AND own.name=cli_tools.name)) ORDER BY name",
+            "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge,egress_hosts,credential FROM cli_tools WHERE tenant_id=?1 OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM cli_tools own WHERE own.tenant_id=?1 AND own.name=cli_tools.name)) ORDER BY name",
         )
         .bind(tenant_id)
         .fetch_all(&self.pool)
@@ -399,6 +399,10 @@ impl EphemeralCliToolRepository for SqliteStore {
                         &row.try_get::<String, _>("allowed_subcommands")?,
                     )?,
                     require_semantic_judge: row.try_get("require_semantic_judge")?,
+                    credential: row
+                        .try_get::<Option<String>, _>("credential")?
+                        .map(|value| serde_json::from_str(&value))
+                        .transpose()?,
                 })
             })
             .collect()

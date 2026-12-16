@@ -645,8 +645,10 @@ mod tests {
 
     #[test]
     fn validates_manifest_headers() {
-        let mut manifest = SealGatewayConfigManifest::default();
-        manifest.api_version = "invalid/v1".to_string();
+        let manifest = SealGatewayConfigManifest {
+            api_version: "invalid/v1".to_string(),
+            ..Default::default()
+        };
         assert!(manifest.validate().is_err());
     }
 

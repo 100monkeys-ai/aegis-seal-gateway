@@ -793,6 +793,74 @@ mod operator_plane_tests {
             wrong.join("\n")
         );
     }
+
+    /// ADR-167 D11.2: the listing tells the orchestrator which secret a CLI
+    /// tool runs with, by vault path and field, so it can seal that secret to
+    /// the gateway for each call. The environment variable is not listed.
+    #[tokio::test]
+    async fn list_tools_names_a_cli_tools_tenant_secret_by_path_and_field() {
+        use presentation::grpc::proto;
+        use presentation::grpc::proto::gateway_invocation_service_server::GatewayInvocationService;
+        let (state, dir) = test_state().await;
+        let tool = |name: &str, credential| domain::EphemeralCliTool {
+            egress_hosts: vec![],
+            name: name.to_string(),
+            description: "deploy".to_string(),
+            docker_image: "example/wrangler@sha256:00".to_string(),
+            allowed_subcommands: vec!["pages".to_string()],
+            require_semantic_judge: false,
+            default_timeout_seconds: 60,
+            registry_credential_path: None,
+            credential,
+            tenant_id: None,
+        };
+        state
+            .cli_tools
+            .save(tool(
+                "wrangler-pages-deploy",
+                Some(domain::CliToolCredential::TenantSecret {
+                    path: "cloudflare/pages-deploy".to_string(),
+                    field: "api_token".to_string(),
+                    env: "CLOUDFLARE_API_TOKEN".to_string(),
+                }),
+            ))
+            .await
+            .expect("saved");
+        state.cli_tools.save(tool("jq", None)).await.expect("saved");
+        let service = GatewayGrpcService::new(state);
+        let mut request = tonic::Request::new(proto::ListToolsRequest::default());
+        request.metadata_mut().insert(
+            "authorization",
+            OperatorCaller::Orchestrator
+                .authorization()
+                .expect("operator token")
+                .parse()
+                .expect("metadata"),
+        );
+        let tools = service
+            .list_tools(request)
+            .await
+            .expect("listed")
+            .into_inner()
+            .tools;
+        let named = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{name} is listed: {tools:?}"))
+                .tenant_secret
+                .clone()
+        };
+        assert_eq!(
+            named("wrangler-pages-deploy"),
+            Some(proto::TenantSecretRef {
+                path: "cloudflare/pages-deploy".to_string(),
+                field: "api_token".to_string(),
+            })
+        );
+        assert_eq!(named("jq"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[cfg(test)]
@@ -995,9 +1063,9 @@ mod grpc_tls_tests {
             cert_path: "/nonexistent/grpc.crt".to_string(),
             key_path: "/nonexistent/grpc.key".to_string(),
         };
-        let err = grpc_server_builder(Some(&missing))
-            .err()
-            .expect("refuses to start");
+        let Err(err) = grpc_server_builder(Some(&missing)) else {
+            panic!("refuses to start");
+        };
         assert!(err.to_string().contains("cert_path"), "{err}");
     }
 
@@ -1043,6 +1111,7 @@ mod grpc_tls_tests {
             credential,
             server_url: String::new(),
             credential_headers: vec![],
+            policy: None,
         }
     }
 
@@ -1104,6 +1173,7 @@ mod grpc_tls_tests {
             .list_tools(operator(proto::ListToolsRequest {
                 tenant_id: "tenant-a".to_string(),
                 acting: Some(acting()),
+                policy: None,
                 bound_servers: vec![proto::BoundServer {
                     server: "loop".to_string(),
                     credential: Some(marker_credential()),

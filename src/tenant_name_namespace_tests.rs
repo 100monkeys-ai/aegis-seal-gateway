@@ -437,7 +437,17 @@ async fn an_internal_invocation_does_not_reach_a_tenants_workflow() {
     let result = gw
         .state
         .invocation_service
-        .invoke_internal("exec-internal", "wf-a", json!({}), None)
+        .invoke_internal(
+            "exec-internal",
+            "wf-a",
+            json!({}),
+            None,
+            &crate::application::InternalCaller {
+                tenant: None,
+                verified_tenant: None,
+                identity_kind: crate::infrastructure::auth::IdentityKind::ServiceAccount,
+            },
+        )
         .await;
     assert!(
         matches!(result, Err(GatewayError::NotFound(_))),

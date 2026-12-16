@@ -309,8 +309,10 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
         request: Request<proto::InvokeWorkflowRequest>,
     ) -> Result<Response<proto::InvokeWorkflowResponse>, Status> {
         // Invocation runs tools with the gateway's credentials: operator only.
-        self.require_operator_metadata(request.metadata()).await?;
+        let (verified_tenant, identity_kind) =
+            self.require_operator_metadata(request.metadata()).await?;
         let req = request.into_inner();
+        let caller = acting_caller(&req.tenant_id, verified_tenant, identity_kind)?;
         self.record_invocation(
             "InvokeWorkflow",
             &req.execution_id,
@@ -334,6 +336,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                 } else {
                     Some(req.zaru_user_token.as_str())
                 },
+                &caller,
             )
             .await
             .map_err(internal)?;
@@ -349,8 +352,10 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
         request: Request<proto::InvokeCliRequest>,
     ) -> Result<Response<proto::InvokeCliResponse>, Status> {
         // Invocation runs tools with the gateway's credentials: operator only.
-        self.require_operator_metadata(request.metadata()).await?;
+        let (verified_tenant, identity_kind) =
+            self.require_operator_metadata(request.metadata()).await?;
         let req = request.into_inner();
+        let caller = acting_caller(&req.tenant_id, verified_tenant, identity_kind)?;
         self.record_invocation(
             "InvokeCli",
             &req.execution_id,
@@ -379,7 +384,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
         let result = self
             .state
             .invocation_service
-            .invoke_internal(&req.execution_id, &req.tool_name, args, None)
+            .invoke_internal(&req.execution_id, &req.tool_name, args, None, &caller)
             .await
             .map_err(internal)?;
 
@@ -710,6 +715,18 @@ fn scope_status(err: crate::infrastructure::errors::GatewayError) -> Status {
 
 fn invalid(err: crate::infrastructure::errors::GatewayError) -> Status {
     Status::invalid_argument(err.to_string())
+}
+
+/// The caller an invocation RPC acts for (ADR-100): the tenant the request
+/// names, held to the verified operator token; refused when the caller may
+/// not act for it.
+fn acting_caller(
+    requested_tenant: &str,
+    verified_tenant: Option<String>,
+    identity_kind: IdentityKind,
+) -> Result<crate::application::InternalCaller, Status> {
+    crate::application::InternalCaller::acting_for(requested_tenant, verified_tenant, identity_kind)
+        .map_err(|_| Status::permission_denied("the caller may act for its own tenant only"))
 }
 
 fn internal(err: crate::infrastructure::errors::GatewayError) -> Status {

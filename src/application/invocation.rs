@@ -48,6 +48,43 @@ pub struct InvocationService {
     config: GatewayConfig,
 }
 
+/// Who an internal invocation acts for: the tenant its names resolve in,
+/// and the verified operator token's tenant and kind (ADR-100).
+#[derive(Debug, Clone)]
+pub struct InternalCaller {
+    /// The tenant the call acts for; `None` resolves global names only.
+    pub tenant: Option<String>,
+    /// The `tenant_id` claim of the verified operator token.
+    pub verified_tenant: Option<String>,
+    pub identity_kind: crate::infrastructure::auth::IdentityKind,
+}
+
+impl InternalCaller {
+    /// The tenant a call acts for, from the tenant the request names and
+    /// the verified caller (ADR-100): naming none, or its own, the caller
+    /// acts for its own tenant; a service account may act for another it
+    /// names; anyone else is refused.
+    pub fn acting_for(
+        requested: &str,
+        verified_tenant: Option<String>,
+        identity_kind: crate::infrastructure::auth::IdentityKind,
+    ) -> Result<Self, GatewayError> {
+        let requested = requested.trim();
+        let tenant = if requested.is_empty() || verified_tenant.as_deref() == Some(requested) {
+            verified_tenant.clone()
+        } else if identity_kind == crate::infrastructure::auth::IdentityKind::ServiceAccount {
+            Some(requested.to_string())
+        } else {
+            return Err(GatewayError::Forbidden);
+        };
+        Ok(Self {
+            tenant,
+            verified_tenant,
+            identity_kind,
+        })
+    }
+}
+
 impl InvocationService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -338,12 +375,15 @@ impl InvocationService {
         }
     }
 
+    /// Invoke a CLI tool or workflow for the orchestrator's inner loop (the
+    /// gRPC `InvokeCli` and `InvokeWorkflow`), as `caller`.
     pub async fn invoke_internal(
         &self,
         execution_id: &str,
         tool_name: &str,
         args: Value,
         zaru_user_token: Option<&str>,
+        caller: &InternalCaller,
     ) -> Result<Value, GatewayError> {
         let security_context = self
             .security_contexts
@@ -367,10 +407,12 @@ impl InvocationService {
             return engine.invoke(tool_name, &args, bearer).await;
         }
 
-        // Internal calls run with no tenant: they resolve global names only.
+        // The name resolves in the tenant the caller acts for: its own
+        // registration, else a global one; with no tenant, a global one only.
+        let tenant = caller.tenant.as_deref();
         if self
             .cli_tools
-            .find_by_name(None, tool_name)
+            .find_by_name(tenant, tool_name)
             .await?
             .is_some()
         {
@@ -400,16 +442,13 @@ impl InvocationService {
                     command,
                     args: cli_args,
                     fsal_mounts,
-                    tenant_id: None,
+                    tenant_id: caller.tenant.clone(),
                     zaru_user_token: zaru_user_token.map(ToString::to_string),
                     allow_human_delegated_credentials: allow_human_delegated,
-                    // Internal inner-loop invocations do not have an
-                    // external authenticated tenant — they run with
-                    // service-internal trust, so no tenant-arg gate
-                    // applies (the arg is None anyway).
-                    authenticated_tenant: None,
-                    authenticated_identity_kind:
-                        crate::infrastructure::auth::IdentityKind::ServiceAccount,
+                    // The engine's tenant gate (ADR-100) checks the tenant
+                    // against the verified caller, as for a SEAL call.
+                    authenticated_tenant: caller.verified_tenant.clone(),
+                    authenticated_identity_kind: caller.identity_kind,
                 })
                 .await
         } else {
@@ -420,7 +459,7 @@ impl InvocationService {
                     args,
                     zaru_user_token,
                     allow_human_delegated,
-                    None,
+                    tenant,
                 )
                 .await
         }

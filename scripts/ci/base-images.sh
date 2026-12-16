@@ -15,9 +15,13 @@
 # `ARG` whose name holds IMAGE or BASE is held to the same rule. A short name
 # such as `ubuntu:24.04` resolves to docker.io and is refused.
 #
-# In:  the Dockerfiles to check as arguments; none checks every Dockerfile*
+# A workflow's `image:` (a service or job container) is held to the same
+# rule: the same outage refused CI's postgres service containers.
+#
+# In:  the files to check as arguments, a `.yml` or `.yaml` read as a
+#      workflow and any other as a Dockerfile; none checks every Dockerfile*
 #      and Containerfile* under the current directory (target/, worktrees/,
-#      node_modules/ and .git/ excluded).
+#      node_modules/ and .git/ excluded) and every .github/workflows/*.yml.
 # Out: one ::error:: line per refused reference, naming file and line; exit
 #      1 if there is any, 0 otherwise.
 set -euo pipefail
@@ -38,10 +42,31 @@ files=("$@")
 if [[ ${#files[@]} -eq 0 ]]; then
     mapfile -t files < <(find . \( -path ./target -o -path ./worktrees -o -path ./.git -o -path '*/node_modules' \) -prune -o \
         -type f \( -name 'Dockerfile*' -o -name 'Containerfile*' \) -print | sort)
+    if [[ -d .github/workflows ]]; then
+        mapfile -t -O "${#files[@]}" files < <(find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
+    fi
 fi
 
 refused=0
 for file in "${files[@]}"; do
+    if [[ "$file" == *.yml || "$file" == *.yaml ]]; then
+        n=0
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            n=$((n + 1))
+            line="${line%$'\r'}"
+            if [[ "$line" =~ ^[[:space:]]*(-[[:space:]]+)?image:[[:space:]]*[\"\']?([^\"\'[:space:]#]+) ]]; then
+                image="${BASH_REMATCH[2]}"
+                # An expression names its image elsewhere.
+                # shellcheck disable=SC2016
+                [[ "$image" == *'${{'* ]] && continue
+                if ! qualified "$image"; then
+                    echo "::error file=$file,line=$n::image: $image is not a fully qualified image off docker.io; name its registry, e.g. public.ecr.aws/docker/library/$image"
+                    refused=1
+                fi
+            fi
+        done <"$file"
+        continue
+    fi
     declare -A args=() stages=()
     n=0
     while IFS= read -r line || [[ -n "$line" ]]; do

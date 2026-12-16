@@ -52,12 +52,36 @@ pub struct SealVerifiedCall {
     pub identity_kind: IdentityKind,
 }
 
-pub fn verify_and_extract(
+/// Whom the gateway trusts to sign a SEAL security token: the pinned PEM
+/// and its issuer, and, while the orchestrator moves to a published key
+/// set, its JWKS and the issuer a token verified against it names.
+pub struct SealTokenTrust<'a> {
+    pub pem: &'a str,
+    pub pem_issuer: &'a str,
+    pub jwks: Option<&'a crate::infrastructure::jwks_validator::JwksValidator>,
+    pub jwks_issuer: &'a str,
+    pub audience: &'a str,
+}
+
+/// The key a security token is verified with, and the issuer it must name.
+async fn trusted_key_for<'a>(
+    trust: &SealTokenTrust<'a>,
+    _security_token: &str,
+) -> Result<(DecodingKey, &'a str), GatewayError> {
+    if trust.pem.trim().is_empty() {
+        return Err(GatewayError::Seal(
+            "SEAL JWT public key is not configured".to_string(),
+        ));
+    }
+    let key = DecodingKey::from_rsa_pem(trust.pem.as_bytes())
+        .map_err(|e| GatewayError::Seal(format!("invalid SEAL JWT public key: {e}")))?;
+    Ok((key, trust.pem_issuer))
+}
+
+pub async fn verify_and_extract(
     envelope: &SealEnvelope,
     public_key_b64: &str,
-    seal_jwt_public_key_pem: &str,
-    seal_jwt_issuer: &str,
-    seal_jwt_audience: &str,
+    trust: &SealTokenTrust<'_>,
 ) -> Result<SealVerifiedCall, GatewayError> {
     let pk_bytes = base64::engine::general_purpose::STANDARD
         .decode(public_key_b64)
@@ -92,26 +116,18 @@ pub fn verify_and_extract(
         GatewayError::Seal(format!("signature verify failed: {e}"))
     })?;
 
-    if seal_jwt_public_key_pem.trim().is_empty() {
-        return Err(GatewayError::Seal(
-            "SEAL JWT public key is not configured".to_string(),
-        ));
-    }
-
-    let validation = rs256_validation(seal_jwt_issuer, seal_jwt_audience);
-    let claims = decode::<SealClaims>(
-        &envelope.security_token,
-        &DecodingKey::from_rsa_pem(seal_jwt_public_key_pem.as_bytes())
-            .map_err(|e| GatewayError::Seal(format!("invalid SEAL JWT public key: {e}")))?,
-        &validation,
-    )
-    .map_err(|e| {
-        // The log names the failed check; the caller learns only that the
-        // token was refused.
-        tracing::warn!(reason = %e, "SEAL security token refused");
-        GatewayError::Seal("security token invalid".to_string())
-    })?
-    .claims;
+    // The envelope's own signature is checked first: a caller who cannot
+    // sign one never reaches the key lookup.
+    let (jwt_key, issuer) = trusted_key_for(trust, &envelope.security_token).await?;
+    let validation = rs256_validation(issuer, trust.audience);
+    let claims = decode::<SealClaims>(&envelope.security_token, &jwt_key, &validation)
+        .map_err(|e| {
+            // The log names the failed check; the caller learns only that the
+            // token was refused.
+            tracing::warn!(reason = %e, "SEAL security token refused");
+            GatewayError::Seal("security token invalid".to_string())
+        })?
+        .claims;
 
     // wid is REQUIRED per spec §4.2.2 and must be non-empty (presence is enforced by
     // deserialization; emptiness is an additional validity check).
@@ -365,13 +381,14 @@ mod tests {
 
     fn verify(security_token: String) -> Result<SealVerifiedCall, GatewayError> {
         let (envelope, public_key_b64) = signed_envelope(security_token);
-        verify_and_extract(
-            &envelope,
-            &public_key_b64,
-            &trusted_key().public_pem,
-            TRUSTED_ISSUER,
-            ACCEPTED_AUDIENCE,
-        )
+        let trust = SealTokenTrust {
+            pem: &trusted_key().public_pem,
+            pem_issuer: TRUSTED_ISSUER,
+            jwks: None,
+            jwks_issuer: "",
+            audience: ACCEPTED_AUDIENCE,
+        };
+        futures::executor::block_on(verify_and_extract(&envelope, &public_key_b64, &trust))
     }
 
     /// **The caller's kind is read from the verified token only** (ADR-100):
@@ -440,6 +457,117 @@ mod tests {
             verify(token).is_ok()
         })
         .await;
+    }
+
+    // -----------------------------------------------------------------------
+    // The JWKS roll: the pinned PEM and the orchestrator's JWKS, one roll.
+    // -----------------------------------------------------------------------
+
+    /// The orchestrator's origin: the issuer its JWKS-signed tokens name.
+    const ORIGIN_ISSUER: &str = "https://aegis.example.test";
+    /// The `kid` the orchestrator publishes its signing key under.
+    const PUBLISHED_KID: &str = "aegis-seal-2026-12";
+
+    /// Verify `security_token` at a gateway trusting the pinned PEM with
+    /// [`TRUSTED_ISSUER`] and the orchestrator's JWKS with [`ORIGIN_ISSUER`].
+    async fn verify_during_the_roll(
+        security_token: String,
+    ) -> Result<SealVerifiedCall, GatewayError> {
+        use crate::infrastructure::jwks_validator::JwksValidator;
+        use crate::infrastructure::test_tokens::{jwks_of, published_key};
+        let jwks = JwksValidator::with_cached_jwks(jwks_of(published_key(), PUBLISHED_KID));
+        let (envelope, public_key_b64) = signed_envelope(security_token);
+        let trust = SealTokenTrust {
+            pem: &trusted_key().public_pem,
+            pem_issuer: TRUSTED_ISSUER,
+            jwks: Some(&jwks),
+            jwks_issuer: ORIGIN_ISSUER,
+            audience: ACCEPTED_AUDIENCE,
+        };
+        verify_and_extract(&envelope, &public_key_b64, &trust).await
+    }
+
+    fn claims_issued_by(issuer: &str) -> Value {
+        let mut claims = valid_seal_claims();
+        claims["iss"] = serde_json::json!(issuer);
+        claims
+    }
+
+    /// **A token carrying a `kid` is verified against the orchestrator's
+    /// JWKS** and must name the orchestrator's origin.
+    #[tokio::test]
+    async fn a_token_with_a_kid_is_verified_against_the_jwks_and_names_the_origin() {
+        use crate::infrastructure::test_tokens::{published_key, sign_rs256_kid};
+        let token = sign_rs256_kid(
+            published_key(),
+            Some(PUBLISHED_KID),
+            &claims_issued_by(ORIGIN_ISSUER),
+        );
+        let call = verify_during_the_roll(token)
+            .await
+            .expect("a token signed with the published key, naming the origin");
+        assert_eq!(call.tenant_id, "tenant-a");
+
+        let token = sign_rs256_kid(
+            published_key(),
+            Some(PUBLISHED_KID),
+            &claims_issued_by(TRUSTED_ISSUER),
+        );
+        assert!(
+            verify_during_the_roll(token).await.is_err(),
+            "a JWKS-verified token naming the pinned key's issuer was accepted"
+        );
+    }
+
+    /// **A `kid` never falls back to the pinned PEM**: a token signed with
+    /// the pinned key under a `kid` the JWKS does not publish is refused.
+    #[tokio::test]
+    async fn a_kid_the_jwks_does_not_publish_is_refused_never_tried_on_the_pinned_key() {
+        use crate::infrastructure::test_tokens::sign_rs256_kid;
+        let token = sign_rs256_kid(
+            trusted_key(),
+            Some("not-published"),
+            &claims_issued_by(TRUSTED_ISSUER),
+        );
+        assert!(
+            verify_during_the_roll(token).await.is_err(),
+            "a kid the JWKS does not publish was verified against the pinned PEM"
+        );
+    }
+
+    /// **A token without a `kid` is the pinned PEM's**, for the one roll:
+    /// accepted signed with the pinned key and naming its issuer, refused
+    /// naming the origin or signed with the published key.
+    #[tokio::test]
+    async fn a_token_without_a_kid_is_verified_against_the_pinned_pem_alone() {
+        use crate::infrastructure::test_tokens::{published_key, sign_rs256_kid};
+        verify_during_the_roll(sign_rs256_kid(
+            trusted_key(),
+            None,
+            &claims_issued_by(TRUSTED_ISSUER),
+        ))
+        .await
+        .expect("a token today's orchestrator signs");
+        assert!(
+            verify_during_the_roll(sign_rs256_kid(
+                trusted_key(),
+                None,
+                &claims_issued_by(ORIGIN_ISSUER)
+            ))
+            .await
+            .is_err(),
+            "a pinned-key token naming the origin was accepted"
+        );
+        assert!(
+            verify_during_the_roll(sign_rs256_kid(
+                published_key(),
+                None,
+                &claims_issued_by(ORIGIN_ISSUER)
+            ))
+            .await
+            .is_err(),
+            "a published-key token without a kid was accepted"
+        );
     }
 
     #[test]

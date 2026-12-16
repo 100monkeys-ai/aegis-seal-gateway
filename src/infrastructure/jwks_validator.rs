@@ -160,6 +160,27 @@ impl JwksValidator {
         Ok(keys)
     }
 
+    /// The RSA key published under `kid`, refetching the JWKS once when
+    /// the cached document does not hold it; `None` when it is not
+    /// published.
+    pub async fn rsa_key(&self, kid: &str) -> Result<Option<DecodingKey>, StatusCode> {
+        let find = |keys: Vec<JwkKey>| keys.into_iter().find(|k| k.kid == kid && k.kty == "RSA");
+        let key = match find(self.get_keys().await?) {
+            Some(key) => Some(key),
+            None => {
+                warn!(kid = %kid, "Key not found in cache, force-refreshing JWKS");
+                find(self.force_refresh().await?)
+            }
+        };
+        key.map(|key| {
+            DecodingKey::from_rsa_components(&key.n, &key.e).map_err(|e| {
+                warn!(error = %e, "Failed to build DecodingKey");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })
+        })
+        .transpose()
+    }
+
     pub async fn validate(
         &self,
         token: &str,

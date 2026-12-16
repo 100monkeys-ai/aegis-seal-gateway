@@ -337,6 +337,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                     Some(req.zaru_user_token.as_str())
                 },
                 &caller,
+                None,
             )
             .await
             .map_err(internal)?;
@@ -372,6 +373,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                     "volume_id": mount.volume_id,
                     "mount_path": mount.mount_path,
                     "read_only": mount.read_only,
+                    "remote_path": mount.remote_path,
                 })
             })
             .collect::<Vec<Value>>();
@@ -384,7 +386,19 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
         let result = self
             .state
             .invocation_service
-            .invoke_internal(&req.execution_id, &req.tool_name, args, None, &caller)
+            .invoke_internal(
+                &req.execution_id,
+                &req.tool_name,
+                args,
+                None,
+                &caller,
+                req.sealed_credential.map(|sealed| {
+                    crate::infrastructure::credential_seal::SealedCredential {
+                        enc: sealed.enc,
+                        ciphertext: sealed.ciphertext,
+                    }
+                }),
+            )
             .await
             .map_err(internal)?;
 

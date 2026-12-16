@@ -12,12 +12,10 @@ pub struct GatewayConfig {
     pub auth_disabled: bool,
     /// JWT claim name used to determine operator role (ADR-088 S6). Default: "aegis_role".
     pub operator_role_claim: String,
-    pub seal_jwt_public_key_pem: String,
-    pub seal_jwt_issuer: String,
     pub seal_jwt_audience: String,
-    /// The orchestrator's published SEAL signing keys; `None`: a SEAL
-    /// security token is verified against the pinned PEM alone.
-    pub seal_jwt_jwks: Option<std::sync::Arc<crate::infrastructure::jwks_validator::JwksValidator>>,
+    /// The orchestrator's published SEAL signing keys: the only keys a SEAL
+    /// security token is verified against.
+    pub seal_jwt_jwks: std::sync::Arc<crate::infrastructure::jwks_validator::JwksValidator>,
     /// The issuer a token verified against [`Self::seal_jwt_jwks`] names.
     pub seal_jwt_jwks_issuer: String,
     pub openbao_addr: Option<String>,
@@ -56,9 +54,7 @@ impl GatewayConfig {
     /// Whom this gateway trusts to sign a SEAL security token.
     pub fn seal_token_trust(&self) -> crate::infrastructure::seal::SealTokenTrust<'_> {
         crate::infrastructure::seal::SealTokenTrust {
-            pem: &self.seal_jwt_public_key_pem,
-            pem_issuer: &self.seal_jwt_issuer,
-            jwks: self.seal_jwt_jwks.as_deref(),
+            jwks: &self.seal_jwt_jwks,
             jwks_issuer: &self.seal_jwt_jwks_issuer,
             audience: &self.seal_jwt_audience,
         }
@@ -99,14 +95,11 @@ impl GatewayConfig {
                 manifest.spec.auth.jwks_cache_ttl_secs,
             ));
 
-        let seal_jwt_jwks = Some(manifest.spec.auth.seal_jwt_jwks_uri.trim())
-            .filter(|uri| !uri.is_empty())
-            .map(|uri| {
-                std::sync::Arc::new(crate::infrastructure::jwks_validator::JwksValidator::new(
-                    uri.to_string(),
-                    manifest.spec.auth.jwks_cache_ttl_secs,
-                ))
-            });
+        let seal_jwt_jwks =
+            std::sync::Arc::new(crate::infrastructure::jwks_validator::JwksValidator::new(
+                manifest.spec.auth.seal_jwt_jwks_uri.trim().to_string(),
+                manifest.spec.auth.jwks_cache_ttl_secs,
+            ));
 
         Ok(Self {
             bind_addr: manifest.spec.network.bind_addr,
@@ -122,8 +115,6 @@ impl GatewayConfig {
                 .operator_role_claim
                 .clone()
                 .unwrap_or_else(|| "aegis_role".to_string()),
-            seal_jwt_public_key_pem: manifest.spec.auth.seal_jwt_public_key_pem,
-            seal_jwt_issuer: manifest.spec.auth.seal_jwt_issuer,
             seal_jwt_audience: manifest.spec.auth.seal_jwt_audience,
             seal_jwt_jwks,
             seal_jwt_jwks_issuer: manifest.spec.auth.seal_jwt_jwks_issuer,

@@ -571,6 +571,18 @@ impl SealGatewayConfigManifest {
                 );
             }
         }
+        match (
+            auth.seal_jwt_jwks_uri.trim().is_empty(),
+            auth.seal_jwt_jwks_issuer.trim().is_empty(),
+        ) {
+            (false, true) => anyhow::bail!(
+                "spec.auth.seal_jwt_jwks_uri is set without spec.auth.seal_jwt_jwks_issuer (or SEAL_GATEWAY_SEAL_JWT_JWKS_ISSUER): a token verified against the JWKS would have no issuer to name"
+            ),
+            (true, false) => anyhow::bail!(
+                "spec.auth.seal_jwt_jwks_issuer is set without spec.auth.seal_jwt_jwks_uri (or SEAL_GATEWAY_SEAL_JWT_JWKS_URI): there is no JWKS to verify its tokens against"
+            ),
+            _ => {}
+        }
         Ok(())
     }
 }

@@ -63,11 +63,34 @@ pub struct SealTokenTrust<'a> {
     pub audience: &'a str,
 }
 
-/// The key a security token is verified with, and the issuer it must name.
+/// The key a security token is verified with, and the issuer it must name:
+/// with a JWKS configured, a token carrying a `kid` is the JWKS's, by that
+/// `kid`, naming the JWKS's issuer, and never falls back to the pinned PEM;
+/// any other token is the pinned PEM's, naming its issuer.
 async fn trusted_key_for<'a>(
     trust: &SealTokenTrust<'a>,
-    _security_token: &str,
+    security_token: &str,
 ) -> Result<(DecodingKey, &'a str), GatewayError> {
+    let refused = || GatewayError::Seal("security token invalid".to_string());
+    if let Some(jwks) = trust.jwks {
+        let header = jsonwebtoken::decode_header(security_token).map_err(|e| {
+            tracing::warn!(reason = %e, "SEAL security token refused");
+            refused()
+        })?;
+        if let Some(kid) = header.kid {
+            return match jwks.rsa_key(&kid).await {
+                Ok(Some(key)) => Ok((key, trust.jwks_issuer)),
+                Ok(None) => {
+                    tracing::warn!(kid = %kid, "SEAL security token refused: its kid is not published");
+                    Err(refused())
+                }
+                Err(status) => {
+                    tracing::warn!(kid = %kid, %status, "SEAL security token refused: the JWKS could not be read");
+                    Err(refused())
+                }
+            };
+        }
+    }
     if trust.pem.trim().is_empty() {
         return Err(GatewayError::Seal(
             "SEAL JWT public key is not configured".to_string(),

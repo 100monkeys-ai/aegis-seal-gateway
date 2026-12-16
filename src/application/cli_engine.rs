@@ -793,11 +793,13 @@ mod tests {
             operator_jwt_audience: "audience".to_string(),
             auth_disabled: true,
             operator_role_claim: "aegis_role".to_string(),
-            seal_jwt_public_key_pem: String::new(),
-            seal_jwt_issuer: "seal-issuer".to_string(),
             seal_jwt_audience: "seal-audience".to_string(),
-            seal_jwt_jwks: None,
-            seal_jwt_jwks_issuer: String::new(),
+            seal_jwt_jwks: std::sync::Arc::new(
+                crate::infrastructure::jwks_validator::JwksValidator::with_cached_jwks(
+                    serde_json::json!({"keys": []}),
+                ),
+            ),
+            seal_jwt_jwks_issuer: "seal-issuer".to_string(),
             openbao_addr: None,
             openbao_token: None,
             openbao_kv_mount: "secret".to_string(),

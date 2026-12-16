@@ -23,11 +23,9 @@ spec:
     jwks_cache_ttl_secs: 300
     operator_jwt_issuer: "aegis-keycloak"
     operator_jwt_audience: "aegis-seal-gateway"
-    seal_jwt_public_key_pem: ""
-    seal_jwt_issuer: "aegis-orchestrator"
     seal_jwt_audience: "aegis-agents"
-    seal_jwt_jwks_uri: ""
-    seal_jwt_jwks_issuer: ""
+    seal_jwt_jwks_uri: "env:SEAL_GATEWAY_SEAL_JWT_JWKS_URI"
+    seal_jwt_jwks_issuer: "env:SEAL_GATEWAY_SEAL_JWT_JWKS_ISSUER"
 
   credentials:
     openbao_addr: null

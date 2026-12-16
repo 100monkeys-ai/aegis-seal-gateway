@@ -355,6 +355,11 @@ pub struct RegisterCliToolRequest {
     /// is in the caller's vault, and the environment variable it is set as.
     #[serde(default)]
     pub credential: Option<crate::domain::CliToolCredential>,
+    /// The hosts the tool's container reaches (ADR-167 D11.3). Empty or
+    /// absent: none, and it runs with no network. Declared, not yet
+    /// enforced: a tool that reaches the network reaches all of it.
+    #[serde(default)]
+    pub egress_hosts: Vec<String>,
 }
 
 #[utoipa::path(
@@ -377,6 +382,7 @@ pub async fn register_cli_tool(
     Json(req): Json<RegisterCliToolRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let tool = EphemeralCliTool {
+        egress_hosts: req.egress_hosts,
         name: req.name,
         description: req.description,
         docker_image: req.docker_image,
@@ -775,6 +781,10 @@ pub struct UpsertSecurityContextRequest {
     pub deny_list: Vec<String>,
     #[serde(default)]
     pub description: String,
+    /// Whether the CLI tools of calls under this context may reach the
+    /// network (ADR-167 D11.3). Absent: `{"mode": "none"}`.
+    #[serde(default)]
+    pub cli_egress: crate::domain::CliEgress,
 }
 
 #[utoipa::path(
@@ -816,6 +826,7 @@ pub async fn upsert_security_context(
     state
         .security_contexts
         .save(SecurityContext {
+            cli_egress: req.cli_egress,
             name: req.name,
             capabilities: req.capabilities,
             deny_list: req.deny_list,

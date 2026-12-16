@@ -273,6 +273,29 @@ impl Capability {
     }
 }
 
+// ── CliEgress ──
+
+/// Whether the containers of the CLI tools a context's calls run may reach
+/// the network (AEGIS ADR-167 D11.3). A tool reaches it only when it
+/// declares `egress_hosts` and the call's context is `open`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CliEgressMode {
+    /// No network: `--network none`.
+    #[default]
+    None,
+    /// The operator's CLI egress network, unrestricted: a tool's declared
+    /// hosts are recorded, not enforced, until the egress proxy lands.
+    Open,
+}
+
+/// A security context's CLI egress (AEGIS ADR-167 D11.3). An object, so
+/// that an allow-list mode can join `mode` without reshaping stored data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct CliEgress {
+    pub mode: CliEgressMode,
+}
+
 // ── SecurityContext ──
 
 /// Named permission boundary for agent MCP tool access (BC-4, ADR-035).
@@ -290,6 +313,9 @@ pub struct SecurityContext {
     /// Optional tenant slug that owns this security context (ADR-056).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
+    /// Whether its calls' CLI tools may reach the network (ADR-167 D11.3).
+    #[serde(default)]
+    pub cli_egress: CliEgress,
 }
 
 impl SecurityContext {
@@ -434,6 +460,7 @@ mod tests {
     #[test]
     fn test_security_context_evaluate_deny_list() {
         let ctx = SecurityContext {
+            cli_egress: Default::default(),
             name: "test".to_string(),
             capabilities: vec![Capability {
                 tool_pattern: "fs.*".to_string(),
@@ -483,6 +510,7 @@ mod tests {
     #[test]
     fn test_deny_list_family_pattern_refuses_only_names_past_its_dot() {
         let ctx = SecurityContext {
+            cli_egress: Default::default(),
             name: "test".to_string(),
             capabilities: vec![Capability {
                 tool_pattern: "*".to_string(),
@@ -510,6 +538,7 @@ mod tests {
     #[test]
     fn test_security_context_evaluate_default_deny() {
         let ctx = SecurityContext {
+            cli_egress: Default::default(),
             name: "test".to_string(),
             capabilities: vec![Capability {
                 tool_pattern: "fs.read".to_string(),
@@ -535,6 +564,7 @@ mod tests {
     #[test]
     fn test_allows_human_delegated_credentials() {
         let ctx_with_wildcard = SecurityContext {
+            cli_egress: Default::default(),
             name: "a".to_string(),
             capabilities: vec![Capability {
                 tool_pattern: "*".to_string(),
@@ -552,6 +582,7 @@ mod tests {
         assert!(ctx_with_wildcard.allows_human_delegated_credentials());
 
         let ctx_with_cred = SecurityContext {
+            cli_egress: Default::default(),
             name: "b".to_string(),
             capabilities: vec![Capability {
                 tool_pattern: "credentials.*".to_string(),
@@ -569,6 +600,7 @@ mod tests {
         assert!(ctx_with_cred.allows_human_delegated_credentials());
 
         let ctx_without = SecurityContext {
+            cli_egress: Default::default(),
             name: "c".to_string(),
             capabilities: vec![Capability {
                 tool_pattern: "fs.*".to_string(),

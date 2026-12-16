@@ -199,6 +199,12 @@ pub enum RefusalCode {
     /// A CLI tool runs with its tenant secret, and the call carries none
     /// (ADR-167 D11.2).
     CredentialMissing,
+    /// A CLI tool reaches the network, and the call's security context lets
+    /// its tools reach none (ADR-167 D11.3).
+    EgressNotAllowed,
+    /// A CLI tool reaches the network, and this gateway has no CLI egress
+    /// network (ADR-167 D11.3).
+    EgressNotConfigured,
 }
 
 /// The gRPC metadata key holding a refusal's [`RefusalCode`].
@@ -222,12 +228,14 @@ impl RefusalCode {
             Self::ServiceUnavailable => "SERVICE_UNAVAILABLE",
             Self::CredentialKeyStale => "CREDENTIAL_KEY_STALE",
             Self::CredentialMissing => "CREDENTIAL_MISSING",
+            Self::EgressNotAllowed => "EGRESS_NOT_ALLOWED",
+            Self::EgressNotConfigured => "EGRESS_NOT_CONFIGURED",
         }
     }
 
     pub fn grpc_code(&self) -> tonic::Code {
         match self {
-            Self::CredentialBindingRequired | Self::CredentialRejected => {
+            Self::CredentialBindingRequired | Self::CredentialRejected | Self::EgressNotAllowed => {
                 tonic::Code::PermissionDenied
             }
             Self::CredentialChannelNotConfidential
@@ -235,9 +243,10 @@ impl RefusalCode {
             | Self::ServiceUnavailable => tonic::Code::Unavailable,
             Self::NotFound => tonic::Code::NotFound,
             Self::InvalidArguments => tonic::Code::InvalidArgument,
-            Self::RemoteToolError | Self::CredentialKeyStale | Self::CredentialMissing => {
-                tonic::Code::FailedPrecondition
-            }
+            Self::RemoteToolError
+            | Self::CredentialKeyStale
+            | Self::CredentialMissing
+            | Self::EgressNotConfigured => tonic::Code::FailedPrecondition,
             Self::RateLimitExceeded => tonic::Code::ResourceExhausted,
         }
     }

@@ -15,6 +15,12 @@ pub struct EphemeralCliTool {
     /// The secret the tool's container runs with, if any (ADR-167 D11.2).
     #[serde(default)]
     pub credential: Option<CliToolCredential>,
+    /// The hosts the tool's container reaches (ADR-167 D11.3). Empty: none,
+    /// and the container runs with no network. Declared and recorded in
+    /// each invocation's event; not yet enforced, so a tool that reaches the
+    /// network reaches all of it.
+    #[serde(default)]
+    pub egress_hosts: Vec<String>,
     /// Tenant that owns this CLI tool. `None` = system-global (visible to all tenants).
     pub tenant_id: Option<String>,
 }
@@ -80,6 +86,11 @@ impl EphemeralCliTool {
         if let Some(credential) = &self.credential {
             credential.validate()?;
         }
+        if let Some(host) = self.egress_hosts.iter().find(|host| !is_host_name(host)) {
+            return Err(GatewayError::Validation(format!(
+                "EphemeralCliTool.egress_hosts: '{host}' is not a host name; give a name such as api.cloudflare.com, with no scheme, port or path"
+            )));
+        }
         if self.name.trim().is_empty() {
             return Err(GatewayError::Validation(
                 "EphemeralCliTool.name cannot be empty".to_string(),
@@ -104,6 +115,20 @@ impl EphemeralCliTool {
     }
 }
 
+/// A DNS host name: dot-separated labels of ASCII letters, digits and '-',
+/// none empty, none starting or ending with '-'.
+fn is_host_name(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EphemeralCliToolSummary {
     pub name: String,
@@ -111,6 +136,8 @@ pub struct EphemeralCliToolSummary {
     pub docker_image: String,
     pub allowed_subcommands: Vec<String>,
     pub require_semantic_judge: bool,
+    #[serde(default)]
+    pub egress_hosts: Vec<String>,
 }
 
 #[cfg(test)]
@@ -120,6 +147,7 @@ mod tests {
     #[test]
     fn cli_tool_timeout_must_be_bounded() {
         let tool = EphemeralCliTool {
+            egress_hosts: vec![],
             name: "terraform".to_string(),
             description: "infra".to_string(),
             docker_image: "mcp/terraform:1.9".to_string(),
@@ -136,6 +164,7 @@ mod tests {
     #[test]
     fn cli_tool_requires_subcommands() {
         let tool = EphemeralCliTool {
+            egress_hosts: vec![],
             name: "terraform".to_string(),
             description: "infra".to_string(),
             docker_image: "mcp/terraform:1.9".to_string(),
@@ -151,6 +180,7 @@ mod tests {
 
     fn with_credential(path: &str, field: &str, env: &str) -> EphemeralCliTool {
         EphemeralCliTool {
+            egress_hosts: vec![],
             name: "wrangler-pages-deploy".to_string(),
             description: "deploy".to_string(),
             docker_image: "example/wrangler@sha256:00".to_string(),

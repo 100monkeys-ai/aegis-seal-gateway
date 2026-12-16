@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS cli_tools (
   default_timeout_seconds INTEGER NOT NULL,
   registry_credential_path TEXT,
   credential TEXT,
+  egress_hosts TEXT NOT NULL DEFAULT '[]',
   tenant_id TEXT
 );
 
@@ -54,7 +55,8 @@ CREATE TABLE IF NOT EXISTS security_contexts (
   capabilities TEXT NOT NULL,
   deny_list TEXT NOT NULL DEFAULT '[]',
   description TEXT NOT NULL DEFAULT '',
-  tenant_id TEXT
+  tenant_id TEXT,
+  cli_egress TEXT NOT NULL DEFAULT '{"mode":"none"}'
 );
 
 -- A name is unique within one tenant's rows, and among the global rows

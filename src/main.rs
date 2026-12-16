@@ -25,7 +25,7 @@ use domain::{
     ApiSpecRepository, EphemeralCliToolRepository, JtiRepository, SealSessionRecord,
     SealSessionRepository, SecurityContextRepository, ToolWorkflowRepository,
 };
-use infrastructure::auth::{inject_seal_tenant_context, require_operator};
+use infrastructure::auth::require_operator;
 use infrastructure::config::GatewayConfig;
 use infrastructure::http_client::HttpClient;
 use infrastructure::metrics::{init_metrics, spawn_session_gauge_task, spawn_session_purge_task};
@@ -313,10 +313,15 @@ async fn build_state_dialling(
 /// `infrastructure::auth::is_public_path` names; a route added here is behind
 /// the operator check unless it is added to that list as well.
 fn build_http_router(state: AppState) -> Router {
+    // The envelope is the credential: its token and signature are verified
+    // by the handler, and the caller's tenant and kind are read from the
+    // verified token only. The body is read up to the configured limit.
     let seal_invoke_routes = Router::new()
         .route("/v1/invoke", post(invoke_seal))
         .route("/v1/seal/invoke", post(invoke_seal))
-        .layer(middleware::from_fn(inject_seal_tenant_context));
+        .layer(axum::extract::DefaultBodyLimit::max(
+            state.config.seal_body_limit_bytes,
+        ));
 
     let mut app = Router::new()
         .merge(SwaggerUi::new("/api-docs").url("/openapi.json", openapi_spec()))
@@ -572,6 +577,29 @@ mod operator_plane_tests {
         .await;
         let _ = std::fs::remove_dir_all(dir);
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// **The SEAL routes read a bounded body.** The route took any body
+    /// whole into memory before it looked at the token, so one request the
+    /// size of the gateway's memory needed no credential at all. A body over
+    /// the limit (`spec.network.seal_body_limit_bytes`, 8 MiB by default) is
+    /// refused `413` before it is read whole.
+    #[tokio::test]
+    async fn a_seal_body_over_the_limit_is_refused_before_it_is_read_whole() {
+        let (state, dir) = test_state().await;
+        let app = build_http_router(state);
+        for path in ["/v1/invoke", "/v1/seal/invoke"] {
+            let oversized = vec![b' '; 8 * 1024 * 1024 + 1];
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(oversized))
+                .expect("request");
+            let status = app.clone().oneshot(request).await.expect("router").status();
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

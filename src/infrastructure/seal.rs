@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::domain::{SealEnvelope, SealToolCall, SealToolParams};
+use crate::infrastructure::auth::{identity_kind_of, IdentityKind};
 use crate::infrastructure::errors::GatewayError;
 use crate::infrastructure::metrics::record_signature_failure;
 use crate::infrastructure::token_validation::rs256_validation;
@@ -26,6 +27,13 @@ struct SealClaims {
     scp: String,
     /// Workload/container ID (REQUIRED per spec §4.2.2).
     wid: String,
+    /// The caller's kind, where the issuer states it (`service_account`).
+    #[serde(default)]
+    identity_kind: Option<String>,
+    /// The caller's username, where the issuer states it; a Keycloak
+    /// service account's starts `service-account-`.
+    #[serde(default)]
+    preferred_username: Option<String>,
 }
 
 pub struct SealVerifiedCall {
@@ -40,6 +48,8 @@ pub struct SealVerifiedCall {
     pub jti: Option<String>,
     /// Security context name from the token — validated against the session.
     pub scp: String,
+    /// The caller's kind (ADR-100), read from the verified token only.
+    pub identity_kind: IdentityKind,
 }
 
 pub fn verify_and_extract(
@@ -110,6 +120,18 @@ pub fn verify_and_extract(
             "security token wid claim is empty".to_string(),
         ));
     }
+    // Every call is in a tenant: a verified token that names none is refused,
+    // never read as a call with no tenant.
+    let tenant_id = claims.tenant_id.trim().to_string();
+    if tenant_id.is_empty() {
+        return Err(GatewayError::Seal(
+            "security token names no tenant".to_string(),
+        ));
+    }
+    let identity_kind = identity_kind_of(
+        claims.identity_kind.as_deref(),
+        claims.preferred_username.as_deref(),
+    );
 
     let tool_call: SealToolCall = serde_json::from_value(envelope.payload.clone())
         .map_err(|e| GatewayError::Seal(format!("invalid payload: {e}")))?;
@@ -127,9 +149,10 @@ pub fn verify_and_extract(
         exec_id: claims.exec_id,
         tool_name: params.name,
         arguments: params.arguments,
-        tenant_id: claims.tenant_id,
+        tenant_id,
         jti: claims.jti,
         scp: claims.scp,
+        identity_kind,
     })
 }
 
@@ -349,6 +372,66 @@ mod tests {
             TRUSTED_ISSUER,
             ACCEPTED_AUDIENCE,
         )
+    }
+
+    /// **The caller's kind is read from the verified token only** (ADR-100):
+    /// a service account by `identity_kind` or a `service-account-` username,
+    /// anyone else a consumer. Nothing read before verification decides it.
+    #[test]
+    fn the_callers_kind_is_read_from_the_verified_token() {
+        let cases = [
+            (serde_json::json!({}), IdentityKind::Consumer),
+            (
+                serde_json::json!({"preferred_username": "alice"}),
+                IdentityKind::Consumer,
+            ),
+            (
+                serde_json::json!({"preferred_username": "service-account-zaru"}),
+                IdentityKind::ServiceAccount,
+            ),
+            (
+                serde_json::json!({"identity_kind": "service_account"}),
+                IdentityKind::ServiceAccount,
+            ),
+        ];
+        for (extra, expected) in cases {
+            let mut claims = valid_seal_claims();
+            for (k, v) in extra.as_object().unwrap() {
+                claims[k] = v.clone();
+            }
+            let call = verify(sign_rs256(trusted_key(), &claims)).expect("a valid token");
+            assert_eq!(call.identity_kind, expected, "{extra}");
+            assert_eq!(call.tenant_id, "tenant-a");
+        }
+    }
+
+    /// **A token that names no tenant is refused**, absent or blank, never
+    /// read as a call with no tenant.
+    #[test]
+    fn a_token_that_names_no_tenant_is_refused() {
+        for tenant in [None, Some(""), Some("   ")] {
+            let mut claims = valid_seal_claims();
+            match tenant {
+                None => {
+                    claims.as_object_mut().unwrap().remove("tenant_id");
+                }
+                Some(t) => claims["tenant_id"] = serde_json::json!(t),
+            }
+            assert!(
+                verify(sign_rs256(trusted_key(), &claims)).is_err(),
+                "tenant {tenant:?} was accepted"
+            );
+        }
+    }
+
+    /// **A token the gateway did not verify decides nothing**: one signed by
+    /// a key it does not trust, claiming a service account, is refused.
+    #[test]
+    fn an_untrusted_token_claiming_a_service_account_is_refused() {
+        let mut claims = valid_seal_claims();
+        claims["identity_kind"] = serde_json::json!("service_account");
+        let token = sign_rs256(crate::infrastructure::test_tokens::untrusted_key(), &claims);
+        assert!(verify(token).is_err());
     }
 
     #[tokio::test]

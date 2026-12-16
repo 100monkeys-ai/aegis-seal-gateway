@@ -558,39 +558,24 @@ mod tests {
         );
     }
 
-    /// **A token without a `kid` is the pinned PEM's**, for the one roll:
-    /// accepted signed with the pinned key and naming its issuer, refused
-    /// naming the origin or signed with the published key.
+    /// **JWKS step 3: a token without a `kid` is refused**, even one
+    /// signed with a key the gateway once pinned and naming its issuer: the
+    /// orchestrator's JWKS is the only key a SEAL security token verifies
+    /// against.
     #[tokio::test]
-    async fn a_token_without_a_kid_is_verified_against_the_pinned_pem_alone() {
+    async fn a_token_without_a_kid_is_refused() {
         use crate::infrastructure::test_tokens::{published_key, sign_rs256_kid};
-        verify_during_the_roll(sign_rs256_kid(
-            trusted_key(),
-            None,
-            &claims_issued_by(TRUSTED_ISSUER),
-        ))
-        .await
-        .expect("a token today's orchestrator signs");
-        assert!(
-            verify_during_the_roll(sign_rs256_kid(
-                trusted_key(),
-                None,
-                &claims_issued_by(ORIGIN_ISSUER)
-            ))
-            .await
-            .is_err(),
-            "a pinned-key token naming the origin was accepted"
-        );
-        assert!(
-            verify_during_the_roll(sign_rs256_kid(
-                published_key(),
-                None,
-                &claims_issued_by(ORIGIN_ISSUER)
-            ))
-            .await
-            .is_err(),
-            "a published-key token without a kid was accepted"
-        );
+        for (key, issuer) in [
+            (trusted_key(), TRUSTED_ISSUER),
+            (published_key(), ORIGIN_ISSUER),
+        ] {
+            assert!(
+                verify_during_the_roll(sign_rs256_kid(key, None, &claims_issued_by(issuer)))
+                    .await
+                    .is_err(),
+                "a token without a kid, naming {issuer}, was accepted"
+            );
+        }
     }
 
     #[test]

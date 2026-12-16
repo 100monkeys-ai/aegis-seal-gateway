@@ -764,10 +764,14 @@ spec:
         );
     }
 
-    const TOKEN_CLAIM_KEYS: [&str; 4] = [
+    /// JWKS step 3: a SEAL security token is verified against the
+    /// orchestrator's JWKS alone, so its URI and the issuer its tokens name
+    /// are required, beside each path's audience and the operator issuer.
+    const TOKEN_CLAIM_KEYS: [&str; 5] = [
         "operator_jwt_issuer",
         "operator_jwt_audience",
-        "seal_jwt_issuer",
+        "seal_jwt_jwks_uri",
+        "seal_jwt_jwks_issuer",
         "seal_jwt_audience",
     ];
 

@@ -357,6 +357,88 @@ mod tests {
         }
     }
 
+    /// The envelope's `timestamp` is an ISO 8601 UTC string on the wire (SEAL
+    /// v1 RFC section 4.1.1), as both SDKs send it; the signature still
+    /// covers it in Unix seconds (section 7.3). Each shared envelope, decoded
+    /// as it arrives, is verified over its vector's bytes.
+    #[test]
+    fn an_envelope_on_the_wire_carries_an_iso_8601_timestamp() {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let envelopes = &vectors()["envelopes"];
+        let key = base64::engine::general_purpose::STANDARD
+            .decode(envelopes["public_key_base64"].as_str().unwrap())
+            .unwrap();
+        let key = VerifyingKey::from_bytes(&key.try_into().unwrap()).unwrap();
+        for c in envelopes["cases"].as_array().unwrap() {
+            let wire = serde_json::json!({
+                "protocol": "seal/v1",
+                "security_token": c["security_token"],
+                "signature": c["signature"],
+                "payload": serde_json::from_str::<Value>(c["payload"].as_str().unwrap()).unwrap(),
+                "timestamp": c["timestamp"],
+            });
+            let envelope: SealEnvelope = serde_json::from_value(wire)
+                .unwrap_or_else(|e| panic!("{}: the SDKs' envelope is refused: {e}", c["name"]));
+            assert_eq!(
+                envelope.timestamp.timestamp(),
+                c["timestamp_unix"].as_i64().unwrap(),
+                "{}",
+                c["name"]
+            );
+            let message = canonical_message(
+                &envelope.security_token,
+                &envelope.payload,
+                envelope.timestamp,
+            )
+            .unwrap();
+            assert_eq!(
+                std::str::from_utf8(&message).unwrap(),
+                c["canonical"].as_str().unwrap(),
+                "{}",
+                c["name"]
+            );
+            let signature = base64::engine::general_purpose::STANDARD
+                .decode(&envelope.signature)
+                .unwrap();
+            key.verify(&message, &Signature::from_slice(&signature).unwrap())
+                .unwrap_or_else(|e| panic!("{}: {e}", c["name"]));
+        }
+    }
+
+    /// Milliseconds, as the SDKs write them, are signed as the whole second.
+    #[test]
+    fn a_timestamp_with_milliseconds_is_signed_as_its_whole_second() {
+        let envelope: SealEnvelope = serde_json::from_value(serde_json::json!({
+            "protocol": "seal/v1",
+            "security_token": "t",
+            "signature": "",
+            "payload": {},
+            "timestamp": "2026-12-12T12:00:00.999Z",
+        }))
+        .expect("an ISO 8601 timestamp with milliseconds");
+        assert_eq!(envelope.timestamp.timestamp(), 1_797_076_800);
+    }
+
+    /// Unix seconds, or any other form, is not the wire form: it is refused.
+    #[test]
+    fn a_timestamp_that_is_not_iso_8601_is_refused() {
+        for timestamp in [
+            serde_json::json!(1_797_076_800),
+            serde_json::json!("1797076800"),
+            serde_json::json!("2026-12-12 12:00:00"),
+            serde_json::json!("2026-12-12T12:00:00"),
+        ] {
+            let decoded = serde_json::from_value::<SealEnvelope>(serde_json::json!({
+                "protocol": "seal/v1",
+                "security_token": "t",
+                "signature": "",
+                "payload": {},
+                "timestamp": timestamp,
+            }));
+            assert!(decoded.is_err(), "{timestamp} was accepted");
+        }
+    }
+
     /// Wire order is not the canonical order: names are sorted at every
     /// level, whatever order they arrived in.
     #[test]

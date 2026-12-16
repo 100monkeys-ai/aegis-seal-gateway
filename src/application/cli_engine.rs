@@ -8,6 +8,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::application::credential_resolver::{CredentialResolver, RegistryCredentials};
+use crate::application::egress_proxy_runner::{self, EgressPlan};
 use crate::application::semantic_gate::{SemanticDecision, SemanticGate};
 use crate::domain::{CredentialResolutionPath, EphemeralCliToolRepository, GatewayEvent};
 use crate::infrastructure::auth::IdentityKind;
@@ -177,7 +178,7 @@ impl CliEngine {
         // D11.2). It lives in this value, zeroed on drop, and in the
         // container CLI's environment; never in an argument, a log, an event
         // or the answer.
-        let network = self.network_for(&tool, &invocation)?;
+        let egress = self.egress_plan(&tool, &invocation)?;
         let secret = self.open_credential(&tool, &invocation, tenant)?;
 
         let registry_for_logout = if let Some(path) = &tool.registry_credential_path {
@@ -245,11 +246,65 @@ impl CliEngine {
             )
             .await?;
 
+        let proxy = match &egress {
+            Some(plan) => Some(
+                egress_proxy_runner::start(
+                    &self.container_cli,
+                    plan,
+                    &invocation.execution_id,
+                    &tool.egress_hosts,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let execution_id = invocation.execution_id.clone();
+        let tool_name = tool.name.clone();
+        let run = self
+            .run_tool(
+                tool,
+                invocation,
+                egress.as_ref(),
+                proxy.as_ref(),
+                secret,
+                registry_for_logout,
+            )
+            .await;
+        let Some(proxy) = proxy else {
+            return run;
+        };
+        let outcome = egress_proxy_runner::stop(&self.container_cli, &proxy).await;
+        self.record_egress(&execution_id, &tool_name, &outcome)
+            .await?;
+        let mut answer = run?;
+        answer["egress_allowed"] = json!(outcome.summary.allowed);
+        answer["egress_denied"] = json!(outcome
+            .decisions
+            .iter()
+            .filter(|d| !d.allowed)
+            .map(|d| json!({"host": d.host, "port": d.port, "reason": d.reason}))
+            .collect::<Vec<_>>());
+        if outcome.summary.unlogged > 0 {
+            answer["egress_unlogged"] = json!(outcome.summary.unlogged);
+        }
+        Ok(answer)
+    }
+
+    /// Run the tool's container and answer what it printed.
+    async fn run_tool(
+        &self,
+        tool: crate::domain::EphemeralCliTool,
+        invocation: CliInvocation,
+        egress: Option<&EgressPlan<'_>>,
+        proxy: Option<&egress_proxy_runner::RunningProxy>,
+        secret: Option<(String, zeroize::Zeroizing<String>)>,
+        registry_for_logout: Option<String>,
+    ) -> Result<serde_json::Value, GatewayError> {
         let mut cmd = Command::new(&self.container_cli);
         cmd.arg("run")
             .arg("--rm")
             .arg("--network")
-            .arg(network)
+            .arg(egress.map_or("none", |plan| plan.internal_network))
             .arg("--read-only")
             .arg("--security-opt")
             .arg("no-new-privileges")
@@ -283,6 +338,17 @@ impl CliEngine {
             cmd.arg("--env")
                 .arg(name.as_str())
                 .env(name.as_str(), value.as_str());
+        }
+
+        if let Some(proxy) = proxy {
+            // The tool resolves nothing: no resolver, and its proxy named by
+            // address (ADR-167 D11.8). The URL carries the call's token, so
+            // it goes by name, like the secret.
+            cmd.arg("--dns").arg("none");
+            for name in ["HTTPS_PROXY", "https_proxy"] {
+                cmd.arg("--env").arg(name).env(name, proxy.url.as_str());
+            }
+            cmd.arg("--env").arg("WRANGLER_SEND_METRICS=false");
         }
 
         cmd.arg(&tool.docker_image)
@@ -327,6 +393,10 @@ impl CliEngine {
             stdout = scrub(&stdout, value.as_bytes());
             stderr = scrub(&stderr, value.as_bytes());
         }
+        if let Some(proxy) = proxy {
+            stdout = scrub(&stdout, proxy.token.as_bytes());
+            stderr = scrub(&stderr, proxy.token.as_bytes());
+        }
         if stdout.len() > 1_048_576 {
             stdout.truncate(1_048_576);
         }
@@ -362,41 +432,116 @@ impl CliEngine {
 }
 
 impl CliEngine {
-    /// The network the tool's container runs on (ADR-167 D11.3): none,
-    /// unless the tool declares the hosts it reaches and the call's security
-    /// context lets its tools reach the network; then the operator's CLI
-    /// egress network. A tool that reaches the network and may not, or has
-    /// no network to reach it by, is refused before anything runs.
-    fn network_for<'a>(
-        &'a self,
+    /// Record in SEAL what the call's egress proxy decided: each logged
+    /// decision, then the counts, including those past the logging cap.
+    async fn record_egress(
+        &self,
+        execution_id: &str,
+        tool_name: &str,
+        outcome: &egress_proxy_runner::EgressOutcome,
+    ) -> Result<(), GatewayError> {
+        for decision in &outcome.decisions {
+            let (kind, event) = if decision.allowed {
+                (
+                    "CliToolEgressAllowed",
+                    GatewayEvent::CliToolEgressAllowed {
+                        execution_id: execution_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        host: decision.host.clone(),
+                        port: decision.port,
+                        decided_at: chrono::Utc::now(),
+                    },
+                )
+            } else {
+                (
+                    "CliToolEgressDenied",
+                    GatewayEvent::CliToolEgressDenied {
+                        execution_id: execution_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        host: decision.host.clone(),
+                        port: decision.port,
+                        reason: decision.reason.clone().unwrap_or_default(),
+                        decided_at: chrono::Utc::now(),
+                    },
+                )
+            };
+            self.event_store
+                .append_event(kind, &serde_json::to_value(event)?)
+                .await?;
+        }
+        self.event_store
+            .append_event(
+                "CliToolEgressSummary",
+                &serde_json::to_value(GatewayEvent::CliToolEgressSummary {
+                    execution_id: execution_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    allowed: outcome.summary.allowed,
+                    denied: outcome.summary.denied,
+                    unlogged: outcome.summary.unlogged,
+                    recorded_at: chrono::Utc::now(),
+                })?,
+            )
+            .await
+    }
+
+    /// How the tool reaches the network (ADR-167 D11.3, D11.8): not at
+    /// all, unless it declares the hosts it reaches and the call's security
+    /// context lets its tools reach the network; then through its own
+    /// egress proxy, from the operator's internal network. A tool that
+    /// reaches the network and may not, or has no way to, is refused before
+    /// anything runs.
+    fn egress_plan(
+        &self,
         tool: &crate::domain::EphemeralCliTool,
         invocation: &CliInvocation,
-    ) -> Result<&'a str, GatewayError> {
+    ) -> Result<Option<EgressPlan<'_>>, GatewayError> {
         use crate::domain::CliEgressMode;
         use crate::infrastructure::errors::RefusalCode;
         if tool.egress_hosts.is_empty() {
-            return Ok("none");
+            return Ok(None);
         }
         if invocation.cli_egress.mode != CliEgressMode::Open {
             return Err(GatewayError::refused(
-                    RefusalCode::EgressNotAllowed,
-                    format!(
-                        "CLI tool '{}' reaches {}, and security context '{}' lets its tools reach no network (cli_egress.mode is none).",
-                        tool.name,
-                        tool.egress_hosts.join(", "),
-                        invocation.security_context
-                    ),
-                ));
+                RefusalCode::EgressNotAllowed,
+                format!(
+                    "CLI tool '{}' reaches {}, and security context '{}' lets its tools reach no network (cli_egress.mode is none).",
+                    tool.name,
+                    tool.egress_hosts.join(", "),
+                    invocation.security_context
+                ),
+            ));
         }
-        self.egress_network.as_deref().ok_or_else(|| {
-                GatewayError::refused(
+        match (
+            self.egress_network.as_deref(),
+            self.egress_internal_network.as_deref(),
+            self.egress_proxy_image.as_deref(),
+        ) {
+            (Some(egress_network), Some(internal_network), Some(proxy_image)) => {
+                Ok(Some(EgressPlan {
+                    internal_network,
+                    egress_network,
+                    proxy_image,
+                }))
+            }
+            (egress, internal, image) => {
+                let missing: Vec<&str> = [
+                    (egress.is_none(), "spec.cli.egress_network"),
+                    (internal.is_none(), "spec.cli.egress_internal_network"),
+                    (image.is_none(), "spec.cli.egress_proxy_image"),
+                ]
+                .into_iter()
+                .filter_map(|(missing, name)| missing.then_some(name))
+                .collect();
+                Err(GatewayError::refused(
                     RefusalCode::EgressNotConfigured,
                     format!(
-                        "CLI tool '{}' reaches the network, and this gateway has no CLI egress network (spec.cli.egress_network).",
-                        tool.name
+                        "CLI tool '{}' reaches the network, and this gateway has no way for it to: {} unset.",
+                        tool.name,
+                        missing.join(", ")
                     ),
-                )
-            })
+                ))
+            }
+        }
     }
 
     /// The tool's secret, as `(env, value)`, opened from the call's sealed

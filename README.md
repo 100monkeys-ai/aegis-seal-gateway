@@ -116,6 +116,9 @@ spec:
     nfs_server_host: "127.0.0.1"
     nfs_port: 2049
     nfs_mount_port: 20048
+    egress_network: null
+    egress_internal_network: null
+    egress_proxy_image: null
   ui:
     enabled: true
 ```
@@ -162,6 +165,21 @@ spec:
 - `SEAL_GATEWAY_NFS_HOST` (default: `127.0.0.1`)
 - `SEAL_GATEWAY_NFS_PORT` (default: `2049`)
 - `SEAL_GATEWAY_NFS_MOUNT_PORT` (default: `20048`)
+- `SEAL_GATEWAY_CLI_EGRESS_NETWORK`, `SEAL_GATEWAY_CLI_EGRESS_INTERNAL_NETWORK`,
+  `SEAL_GATEWAY_CLI_EGRESS_PROXY_IMAGE` (`spec.cli.egress_network`,
+  `egress_internal_network`, `egress_proxy_image`) — how a CLI tool that
+  declares `egress_hosts` reaches the network, under a security context whose
+  `cli_egress.mode` is `open`. The tool runs on the internal network (create
+  it `--internal --disable-dns`) with no resolver, and reaches the world only
+  through a proxy started for the call from `egress_proxy_image` (this
+  gateway's own image, run as `aegis-seal-gateway egress-proxy`), on both the
+  internal and the egress network. The proxy admits `CONNECT host:443` for
+  the tool's declared hosts only, exactly, to the public address it resolved
+  and checked, with the TLS ClientHello's SNI naming the same host; every
+  decision is recorded in SEAL (`CliToolEgressAllowed`,
+  `CliToolEgressDenied`, `CliToolEgressSummary`), and the call's answer
+  carries `egress_allowed` and `egress_denied`. With any of the three unset,
+  such a tool is refused `EGRESS_NOT_CONFIGURED` before it runs.
 - `METRICS_PORT` (default: `9092`) — Prometheus `/metrics` endpoint port
 - `METRICS_BIND` (default: `127.0.0.1`) — metrics listener bind address;
   set to `0.0.0.0` in deployment manifests so Prometheus can scrape

@@ -1160,7 +1160,7 @@ mod invocation_tests {
         std::fs::write(
             &cli,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{d}/args'\n",
+                "#!/bin/sh\ncase \"$1\" in\n  run) [ \"$2\" = -d ] && echo proxy-1 && exit 0; printf '%s\\n' \"$@\" > '{d}/args' ;;\n  inspect) echo 10.89.7.2 ;;\n  logs) echo '\"ready\"' ;;\nesac\n",
                 d = dir.display()
             ),
         )
@@ -1170,6 +1170,8 @@ mod invocation_tests {
         let mut config = gateway_config_trusting_test_keys(&url);
         config.container_cli = cli.display().to_string();
         config.cli_egress_network = Some("aegis-cli-egress".to_string());
+        config.cli_egress_internal_network = Some("aegis-cli-internal".to_string());
+        config.cli_egress_proxy_image = Some("example/seal-gateway@sha256:11".to_string());
         let (state, _jti) = crate::build_state(config).await.expect("build state");
         state
             .cli_tools
@@ -1236,8 +1238,8 @@ mod invocation_tests {
 
         deployed.expect("the tool runs under the run's context");
         assert!(
-            args.contains("--network\naegis-cli-egress\n"),
-            "the container is not on the egress network: {args}"
+            args.contains("--network\naegis-cli-internal\n"),
+            "the container is not on the internal network, behind its proxy: {args}"
         );
         let unknown = unknown.expect_err("an unknown context is refused");
         assert_eq!(unknown.code(), tonic::Code::NotFound, "{unknown:?}");

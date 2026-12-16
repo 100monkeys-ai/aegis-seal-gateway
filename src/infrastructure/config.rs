@@ -39,6 +39,8 @@ pub struct GatewayConfig {
     pub seal_body_limit_bytes: usize,
     /// Remote MCP servers registered as data (AEGIS ADR-132 G1).
     pub mcp_servers: Vec<crate::domain::RemoteMcpServer>,
+    /// The global security contexts `spec.security_contexts` declares.
+    pub security_contexts: Vec<crate::domain::SecurityContext>,
 }
 
 impl GatewayConfig {
@@ -64,6 +66,12 @@ impl GatewayConfig {
             }
             mcp_servers.push(server);
         }
+
+        let security_contexts =
+            crate::infrastructure::security_contexts::declared_security_contexts(
+                &manifest.spec.security_contexts,
+            )
+            .map_err(|e| anyhow::anyhow!("security_contexts: {e}"))?;
 
         let jwks_validator =
             std::sync::Arc::new(crate::infrastructure::jwks_validator::JwksValidator::new(
@@ -137,6 +145,7 @@ impl GatewayConfig {
             seal_body_limit_bytes: manifest.spec.network.seal_body_limit_bytes,
             grpc_tls: manifest.spec.network.grpc_tls,
             mcp_servers,
+            security_contexts,
         })
     }
 

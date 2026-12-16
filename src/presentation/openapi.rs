@@ -50,6 +50,7 @@ use crate::presentation::control_plane::{
         crate::domain::CliToolCredential,
         crate::domain::CliEgress,
         crate::domain::CliEgressMode,
+        crate::domain::SecurityContextSource,
         CredentialRef,
         WorkflowStep,
         StepErrorPolicy,

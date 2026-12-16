@@ -38,6 +38,24 @@ pub struct SealGatewayConfigSpec {
     /// G1), registered as data.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<GatewayMcpServerConfig>,
+    /// Global security contexts declared as data. The configuration owns
+    /// them: they are upserted at startup, removed once no longer declared,
+    /// and the management API cannot create or change one of their names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub security_contexts: Vec<GatewaySecurityContextConfig>,
+}
+
+/// One security context declared in the gateway's configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewaySecurityContextConfig {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub capabilities: Vec<crate::domain::Capability>,
+    #[serde(default)]
+    pub deny_list: Vec<String>,
+    #[serde(default)]
+    pub cli_egress: crate::domain::CliEgress,
 }
 
 /// One remote MCP server: its name (the prefix of its tools' names) and its
@@ -600,6 +618,37 @@ mod tests {
         let mut manifest = SealGatewayConfigManifest::default();
         manifest.api_version = "invalid/v1".to_string();
         assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn declares_security_contexts_as_data() {
+        let yaml = r#"
+apiVersion: seal.100monkeys.ai/v1
+kind: SealGatewayConfig
+metadata:
+  name: test-gateway
+spec:
+  security_contexts:
+    - name: pages-deploy
+      description: "A run that deploys a static site"
+      capabilities:
+        - tool_pattern: wrangler-pages-deploy
+      cli_egress:
+        mode: open
+"#;
+        let manifest: SealGatewayConfigManifest = serde_norway::from_str(yaml).expect("parses");
+        let declared = &manifest.spec.security_contexts;
+        assert_eq!(declared.len(), 1);
+        assert_eq!(declared[0].name, "pages-deploy");
+        assert_eq!(
+            declared[0].capabilities[0].tool_pattern,
+            "wrangler-pages-deploy"
+        );
+        assert!(declared[0].deny_list.is_empty());
+        assert_eq!(
+            declared[0].cli_egress.mode,
+            crate::domain::CliEgressMode::Open
+        );
     }
 
     #[test]

@@ -54,13 +54,14 @@ impl SqliteStore {
 /// Columns added after a table's first release, for a database an earlier
 /// gateway created: `schema.sql` creates a table only when it is missing, so
 /// it never adds a column to one that exists.
-const ADDED_COLUMNS: [(&str, &str); 3] = [
+const ADDED_COLUMNS: [(&str, &str); 4] = [
     ("cli_tools", "credential TEXT"),
     ("cli_tools", "egress_hosts TEXT NOT NULL DEFAULT '[]'"),
     (
         "security_contexts",
         "cli_egress TEXT NOT NULL DEFAULT '{\"mode\":\"none\"}'",
     ),
+    ("security_contexts", "source TEXT NOT NULL DEFAULT 'api'"),
 ];
 
 async fn add_missing_columns(pool: &sqlx::SqlitePool) -> Result<(), GatewayError> {
@@ -555,13 +556,14 @@ fn seal_session_from_sqlite_row(
 impl SecurityContextRepository for SqliteStore {
     async fn save(&self, context: SecurityContext) -> Result<(), GatewayError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            r#"INSERT INTO security_contexts(name, capabilities, deny_list, description, tenant_id, cli_egress)
-            VALUES (?, ?, ?, ?, ?, ?)
+            r#"INSERT INTO security_contexts(name, capabilities, deny_list, description, tenant_id, cli_egress, source)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT {} DO UPDATE SET
               capabilities = excluded.capabilities,
               deny_list = excluded.deny_list,
               description = excluded.description,
-              cli_egress = excluded.cli_egress"#,
+              cli_egress = excluded.cli_egress,
+              source = excluded.source"#,
             name_conflict_target(context.tenant_id.as_deref())
         )))
         .bind(context.name)
@@ -570,8 +572,18 @@ impl SecurityContextRepository for SqliteStore {
         .bind(context.description)
         .bind(context.tenant_id)
         .bind(serde_json::to_string(&context.cli_egress)?)
+        .bind(context.source.as_str())
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn delete(&self, tenant: Option<&str>, name: &str) -> Result<(), GatewayError> {
+        sqlx::query("DELETE FROM security_contexts WHERE name=?1 AND tenant_id IS ?2")
+            .bind(name)
+            .bind(tenant)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -581,7 +593,7 @@ impl SecurityContextRepository for SqliteStore {
         name: &str,
     ) -> Result<Option<SecurityContext>, GatewayError> {
         let row = sqlx::query(
-            "SELECT name, capabilities, deny_list, description, tenant_id, cli_egress FROM security_contexts WHERE name = ?1 AND (tenant_id=?2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
+            "SELECT name, capabilities, deny_list, description, tenant_id, cli_egress, source FROM security_contexts WHERE name = ?1 AND (tenant_id=?2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
         )
         .bind(name)
         .bind(tenant)
@@ -589,6 +601,9 @@ impl SecurityContextRepository for SqliteStore {
         .await?;
         row.map(|r| {
             Ok(SecurityContext {
+                source: crate::domain::SecurityContextSource::from_stored(
+                    &r.try_get::<String, _>("source")?,
+                ),
                 cli_egress: serde_json::from_str(&r.try_get::<String, _>("cli_egress")?)?,
                 name: r.try_get("name")?,
                 capabilities: serde_json::from_str(&r.try_get::<String, _>("capabilities")?)?,
@@ -605,7 +620,7 @@ impl SecurityContextRepository for SqliteStore {
         tenant_id: Option<&str>,
     ) -> Result<Vec<SecurityContext>, GatewayError> {
         let rows = sqlx::query(
-            "SELECT name, capabilities, deny_list, description, tenant_id, cli_egress FROM security_contexts WHERE tenant_id=?1 OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM security_contexts own WHERE own.tenant_id=?1 AND own.name=security_contexts.name)) ORDER BY name",
+            "SELECT name, capabilities, deny_list, description, tenant_id, cli_egress, source FROM security_contexts WHERE tenant_id=?1 OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM security_contexts own WHERE own.tenant_id=?1 AND own.name=security_contexts.name)) ORDER BY name",
         )
         .bind(tenant_id)
         .fetch_all(&self.pool)
@@ -613,6 +628,9 @@ impl SecurityContextRepository for SqliteStore {
         rows.into_iter()
             .map(|row| {
                 Ok(SecurityContext {
+                    source: crate::domain::SecurityContextSource::from_stored(
+                        &row.try_get::<String, _>("source")?,
+                    ),
                     cli_egress: serde_json::from_str(&row.try_get::<String, _>("cli_egress")?)?,
                     name: row.try_get("name")?,
                     capabilities: serde_json::from_str(&row.try_get::<String, _>("capabilities")?)?,

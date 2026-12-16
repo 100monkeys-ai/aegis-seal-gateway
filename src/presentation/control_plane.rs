@@ -811,6 +811,20 @@ pub async fn upsert_security_context(
             "security context name cannot be empty".to_string(),
         )));
     }
+    // A name the gateway's configuration declares is the configuration's:
+    // the API neither changes it nor shadows it with a tenant's own.
+    if state
+        .security_contexts
+        .find_by_name(None, &req.name)
+        .await
+        .map_err(error_response)?
+        .is_some_and(|context| context.source == crate::domain::SecurityContextSource::Config)
+    {
+        return Err(error_response(GatewayError::Conflict(format!(
+            "security context '{}' is declared in the gateway's configuration (spec.security_contexts); change it there",
+            req.name
+        ))));
+    }
     let caller = tenant.tenant_id.as_deref();
     let existing = state
         .security_contexts
@@ -826,6 +840,7 @@ pub async fn upsert_security_context(
     state
         .security_contexts
         .save(SecurityContext {
+            source: Default::default(),
             cli_egress: req.cli_egress,
             name: req.name,
             capabilities: req.capabilities,

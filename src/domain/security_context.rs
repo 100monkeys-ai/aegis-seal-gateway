@@ -296,6 +296,40 @@ pub struct CliEgress {
     pub mode: CliEgressMode,
 }
 
+// ── SecurityContextSource ──
+
+/// Where a security context comes from. A context declared in the
+/// gateway's configuration (`spec.security_contexts`) is the configuration's:
+/// the management API cannot create, change or shadow one of that name, and
+/// it is removed at startup once no longer declared.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SecurityContextSource {
+    /// Made through the management API, or one of the built-in contexts.
+    #[default]
+    Api,
+    /// Declared in `spec.security_contexts`.
+    Config,
+}
+
+impl SecurityContextSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::Config => "config",
+        }
+    }
+
+    /// The stored value; anything but `config` is `api`.
+    pub fn from_stored(value: &str) -> Self {
+        if value == "config" {
+            Self::Config
+        } else {
+            Self::Api
+        }
+    }
+}
+
 // ── SecurityContext ──
 
 /// Named permission boundary for agent MCP tool access (BC-4, ADR-035).
@@ -316,6 +350,9 @@ pub struct SecurityContext {
     /// Whether its calls' CLI tools may reach the network (ADR-167 D11.3).
     #[serde(default)]
     pub cli_egress: CliEgress,
+    /// Whether the management API or the gateway's configuration owns it.
+    #[serde(default)]
+    pub source: SecurityContextSource,
 }
 
 impl SecurityContext {
@@ -460,6 +497,7 @@ mod tests {
     #[test]
     fn test_security_context_evaluate_deny_list() {
         let ctx = SecurityContext {
+            source: Default::default(),
             cli_egress: Default::default(),
             name: "test".to_string(),
             capabilities: vec![Capability {
@@ -510,6 +548,7 @@ mod tests {
     #[test]
     fn test_deny_list_family_pattern_refuses_only_names_past_its_dot() {
         let ctx = SecurityContext {
+            source: Default::default(),
             cli_egress: Default::default(),
             name: "test".to_string(),
             capabilities: vec![Capability {
@@ -538,6 +577,7 @@ mod tests {
     #[test]
     fn test_security_context_evaluate_default_deny() {
         let ctx = SecurityContext {
+            source: Default::default(),
             cli_egress: Default::default(),
             name: "test".to_string(),
             capabilities: vec![Capability {
@@ -564,6 +604,7 @@ mod tests {
     #[test]
     fn test_allows_human_delegated_credentials() {
         let ctx_with_wildcard = SecurityContext {
+            source: Default::default(),
             cli_egress: Default::default(),
             name: "a".to_string(),
             capabilities: vec![Capability {
@@ -582,6 +623,7 @@ mod tests {
         assert!(ctx_with_wildcard.allows_human_delegated_credentials());
 
         let ctx_with_cred = SecurityContext {
+            source: Default::default(),
             cli_egress: Default::default(),
             name: "b".to_string(),
             capabilities: vec![Capability {
@@ -600,6 +642,7 @@ mod tests {
         assert!(ctx_with_cred.allows_human_delegated_credentials());
 
         let ctx_without = SecurityContext {
+            source: Default::default(),
             cli_egress: Default::default(),
             name: "c".to_string(),
             capabilities: vec![Capability {

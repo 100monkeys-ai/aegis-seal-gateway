@@ -749,3 +749,48 @@ async fn a_tool_declares_its_egress_hosts_and_a_context_its_cli_egress() {
         );
     }
 }
+
+/// A security context the gateway's configuration declares is the
+/// configuration's: the management API can neither change it nor shadow it
+/// with a tenant's own of that name.
+#[tokio::test]
+async fn the_api_cannot_change_or_shadow_a_context_the_configuration_declares() {
+    let gw = Gateway::new().await;
+    let declared = crate::infrastructure::security_contexts::declared_security_contexts(&[
+        serde_json::from_value(json!({
+            "name": "pages-deploy",
+            "description": "declared",
+            "capabilities": [{"tool_pattern": "wrangler-pages-deploy"}],
+            "cli_egress": {"mode": "open"}
+        }))
+        .expect("a declaration"),
+    ])
+    .expect("declared");
+    crate::infrastructure::security_contexts::sync_declared_security_contexts(
+        gw.state.security_contexts.as_ref(),
+        &declared,
+    )
+    .await
+    .expect("synced");
+
+    for tenant in [SYSTEM, A] {
+        let (status, body) = gw
+            .call(
+                Method::POST,
+                "/v1/security-contexts",
+                tenant,
+                Some(context_body("pages-deploy", "changed through the API")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{tenant:?}: {body}");
+        assert!(
+            body.to_string().contains("spec.security_contexts"),
+            "the refusal says where to change it: {body}"
+        );
+    }
+    let read = gw
+        .ok(Method::GET, "/v1/security-contexts/pages-deploy", A, None)
+        .await;
+    assert_eq!(read["description"], "declared", "{read}");
+    assert_eq!(read["source"], "config", "{read}");
+}

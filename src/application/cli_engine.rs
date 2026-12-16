@@ -758,6 +758,7 @@ mod tests {
                     docker_image: tool.docker_image.clone(),
                     allowed_subcommands: tool.allowed_subcommands.clone(),
                     require_semantic_judge: tool.require_semantic_judge,
+                    credential: tool.credential.clone(),
                 })
                 .collect())
         }

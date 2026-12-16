@@ -351,6 +351,10 @@ pub struct RegisterCliToolRequest {
     pub require_semantic_judge: bool,
     pub default_timeout_seconds: u32,
     pub registry_credential_path: Option<crate::domain::CredentialResolutionPath>,
+    /// The secret the tool's container runs with (ADR-167 D11.2): where it
+    /// is in the caller's vault, and the environment variable it is set as.
+    #[serde(default)]
+    pub credential: Option<crate::domain::CliToolCredential>,
 }
 
 #[utoipa::path(
@@ -380,6 +384,7 @@ pub async fn register_cli_tool(
         require_semantic_judge: req.require_semantic_judge,
         default_timeout_seconds: req.default_timeout_seconds,
         registry_credential_path: req.registry_credential_path,
+        credential: req.credential,
         tenant_id: tenant.tenant_id.clone(),
     };
     tool.validate().map_err(error_response)?;
@@ -412,6 +417,26 @@ pub async fn register_cli_tool(
         .await
         .map_err(error_response)?;
     Ok(Json(json!({"saved": true})))
+}
+
+/// The key a CLI tool's tenant secret is sealed to (ADR-167 D11.2): HPKE
+/// base mode, the suite it names, the X25519 public key in base64. It is
+/// made per process; after a restart a value sealed to the earlier key is
+/// refused `CREDENTIAL_KEY_STALE`, and the sealer fetches this again.
+#[utoipa::path(
+    get,
+    path = "/v1/seal/credential-key",
+    tag = "SEAL",
+    responses(
+        (status = 200, description = "The suite and the X25519 public key"),
+        (status = 401, description = "Unauthorized"),
+    ),
+    security(("bearer_jwt" = [])),
+)]
+pub async fn get_credential_key(
+    State(state): State<AppState>,
+) -> Json<crate::infrastructure::credential_seal::PublishedCredentialKey> {
+    Json(state.credential_key.published())
 }
 
 #[utoipa::path(

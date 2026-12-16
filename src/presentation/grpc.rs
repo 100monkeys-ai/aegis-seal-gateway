@@ -566,6 +566,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                 input_schema_json: tool.input_schema.to_string(),
                 tags: vec!["mcp".to_string(), tool.server],
                 category: "external".to_string(),
+                tenant_secret: None,
             });
         let workflows = self
             .state
@@ -583,6 +584,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                     input_schema_json,
                     tags: vec!["workflow".to_string()],
                     category: "external".to_string(),
+                    tenant_secret: None,
                 }
             });
 
@@ -622,6 +624,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                     input_schema_json,
                     tags,
                     category: "external".to_string(),
+                    tenant_secret: None,
                 }
             });
 
@@ -637,6 +640,7 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                     input_schema_json,
                     tags: vec!["native".to_string(), "volume".to_string()],
                     category: "internal".to_string(),
+                    tenant_secret: None,
                 }
             });
 

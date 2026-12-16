@@ -60,10 +60,27 @@ pub fn init_metrics() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The commit CI built this executable from (`AEGIS_BUILD_COMMIT` at build
+/// time, passed into the image build by docker-publish); absent for a local
+/// build.
+const BUILD_COMMIT: Option<&str> = option_env!("AEGIS_BUILD_COMMIT");
+
+/// The labels of the `aegis_gateway_build_info` gauge: which build this
+/// gateway runs. The commit is `unknown` for a build that names none.
+fn build_info_labels(version: &str, commit: Option<&str>) -> Vec<metrics::Label> {
+    let _ = (version, commit);
+    Vec::new()
+}
+
 /// Pre-register metric descriptors so they appear in scrapes before the first
 /// event is recorded. The `metrics` crate deduplicates registrations by name,
 /// so subsequent emissions reuse the same handles.
 fn register_descriptors() {
+    metrics::gauge!(
+        "aegis_gateway_build_info",
+        build_info_labels(env!("CARGO_PKG_VERSION"), BUILD_COMMIT)
+    )
+    .set(1.0);
     metrics::counter!("aegis_seal_attestations_total", "outcome" => "ok").absolute(0);
     metrics::counter!("aegis_seal_signature_failures_total").absolute(0);
     metrics::gauge!("aegis_seal_sessions_active").set(0.0);
@@ -462,5 +479,39 @@ mod session_gauge_tests {
             calls.iter().all(|method| *method == "count_active"),
             "the gauge called {calls:?}; it may only ask count_active"
         );
+    }
+}
+
+#[cfg(test)]
+mod build_info_tests {
+    use super::build_info_labels;
+
+    fn label(commit: Option<&str>, key: &str) -> Option<String> {
+        build_info_labels("1.2.0-beta", commit)
+            .into_iter()
+            .find(|label| label.key() == key)
+            .map(|label| label.value().to_string())
+    }
+
+    /// A host's gateway commit is read from its metrics:
+    /// `aegis_gateway_build_info` names the commit CI built the running
+    /// executable from, and the version.
+    #[test]
+    fn build_info_names_the_commit_the_gateway_runs() {
+        let sha = "efbc6aa3e2f127d00f02cc737e1dbe28f6434a27";
+        assert_eq!(
+            label(Some(sha), "commit").as_deref(),
+            Some(sha),
+            "aegis_gateway_build_info does not name the commit"
+        );
+        assert_eq!(label(Some(sha), "version").as_deref(), Some("1.2.0-beta"));
+    }
+
+    /// A local build names no commit, and an image built without the build
+    /// argument names an empty one: both read `unknown`, never an empty label.
+    #[test]
+    fn a_build_that_names_no_commit_reads_unknown() {
+        assert_eq!(label(None, "commit").as_deref(), Some("unknown"));
+        assert_eq!(label(Some(""), "commit").as_deref(), Some("unknown"));
     }
 }

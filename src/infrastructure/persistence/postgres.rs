@@ -305,15 +305,16 @@ impl EphemeralCliToolRepository for PostgresStore {
         tool.validate()?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"INSERT INTO cli_tools
-            (name, description, docker_image, allowed_subcommands, require_semantic_judge, default_timeout_seconds, registry_credential_path, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            (name, description, docker_image, allowed_subcommands, require_semantic_judge, default_timeout_seconds, registry_credential_path, credential, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             ON CONFLICT {} DO UPDATE SET
               description = EXCLUDED.description,
               docker_image = EXCLUDED.docker_image,
               allowed_subcommands = EXCLUDED.allowed_subcommands,
               require_semantic_judge = EXCLUDED.require_semantic_judge,
               default_timeout_seconds = EXCLUDED.default_timeout_seconds,
-              registry_credential_path = EXCLUDED.registry_credential_path"#,
+              registry_credential_path = EXCLUDED.registry_credential_path,
+              credential = EXCLUDED.credential"#,
             name_conflict_target(tool.tenant_id.as_deref())
         )))
         .bind(tool.name)
@@ -327,6 +328,7 @@ impl EphemeralCliToolRepository for PostgresStore {
                 .map(|value| serde_json::to_string(&value))
                 .transpose()?,
         )
+        .bind(tool.credential.map(|v| serde_json::to_string(&v)).transpose()?)
         .bind(tool.tenant_id)
         .execute(&self.pool)
         .await?;
@@ -339,7 +341,7 @@ impl EphemeralCliToolRepository for PostgresStore {
         name: &str,
     ) -> Result<Option<EphemeralCliTool>, GatewayError> {
         let row = sqlx::query(
-            "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge,default_timeout_seconds,registry_credential_path,tenant_id FROM cli_tools WHERE name=$1 AND (tenant_id=$2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
+            "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge,default_timeout_seconds,registry_credential_path,credential,tenant_id FROM cli_tools WHERE name=$1 AND (tenant_id=$2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
         )
         .bind(name)
         .bind(tenant)
@@ -385,6 +387,7 @@ impl EphemeralCliToolRepository for PostgresStore {
 
 fn cli_tool_from_row(row: sqlx::postgres::PgRow) -> Result<EphemeralCliTool, GatewayError> {
     let registry_path: Option<String> = row.try_get("registry_credential_path")?;
+    let credential: Option<String> = row.try_get("credential")?;
     Ok(EphemeralCliTool {
         name: row.try_get("name")?,
         description: row.try_get("description")?,
@@ -395,6 +398,9 @@ fn cli_tool_from_row(row: sqlx::postgres::PgRow) -> Result<EphemeralCliTool, Gat
         require_semantic_judge: row.try_get("require_semantic_judge")?,
         default_timeout_seconds: row.try_get::<i64, _>("default_timeout_seconds")? as u32,
         registry_credential_path: registry_path
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?,
+        credential: credential
             .map(|value| serde_json::from_str(&value))
             .transpose()?,
         tenant_id: row.try_get("tenant_id")?,

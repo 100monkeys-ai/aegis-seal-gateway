@@ -193,6 +193,12 @@ pub enum RefusalCode {
     RateLimitExceeded,
     UpstreamUnavailable,
     ServiceUnavailable,
+    /// A CLI tool's credential was not sealed to the gateway's current key,
+    /// or not for this call (ADR-167 D11.2): fetch the key and seal again.
+    CredentialKeyStale,
+    /// A CLI tool runs with its tenant secret, and the call carries none
+    /// (ADR-167 D11.2).
+    CredentialMissing,
 }
 
 /// The gRPC metadata key holding a refusal's [`RefusalCode`].
@@ -214,6 +220,8 @@ impl RefusalCode {
             Self::RateLimitExceeded => "RATE_LIMIT_EXCEEDED",
             Self::UpstreamUnavailable => "UPSTREAM_UNAVAILABLE",
             Self::ServiceUnavailable => "SERVICE_UNAVAILABLE",
+            Self::CredentialKeyStale => "CREDENTIAL_KEY_STALE",
+            Self::CredentialMissing => "CREDENTIAL_MISSING",
         }
     }
 
@@ -227,7 +235,9 @@ impl RefusalCode {
             | Self::ServiceUnavailable => tonic::Code::Unavailable,
             Self::NotFound => tonic::Code::NotFound,
             Self::InvalidArguments => tonic::Code::InvalidArgument,
-            Self::RemoteToolError => tonic::Code::FailedPrecondition,
+            Self::RemoteToolError | Self::CredentialKeyStale | Self::CredentialMissing => {
+                tonic::Code::FailedPrecondition
+            }
             Self::RateLimitExceeded => tonic::Code::ResourceExhausted,
         }
     }
@@ -239,6 +249,14 @@ impl GatewayError {
             code,
             message: message.into(),
             retry_after: None,
+        }
+    }
+
+    /// The code of a refusal; `None` for any other error.
+    pub fn refusal_code(&self) -> Option<RefusalCode> {
+        match self {
+            Self::Refused { code, .. } => Some(*code),
+            _ => None,
         }
     }
 

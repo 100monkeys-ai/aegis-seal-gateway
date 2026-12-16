@@ -19,4 +19,7 @@ pub struct AppState {
     pub audit_store: Arc<dyn EventStore>,
     pub invocation_service: InvocationService,
     pub explorer_service: ExplorerService,
+    /// This process's key for CLI tool credentials sealed to it (ADR-167
+    /// D11.2), published at `GET /v1/seal/credential-key`.
+    pub credential_key: Arc<crate::infrastructure::credential_seal::CredentialKey>,
 }

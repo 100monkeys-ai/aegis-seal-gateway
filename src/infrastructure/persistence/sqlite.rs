@@ -46,8 +46,33 @@ impl SqliteStore {
         sqlx::query(include_str!("schema.sql"))
             .execute(&pool)
             .await?;
+        add_missing_columns(&pool).await?;
         Ok(Self { pool })
     }
+}
+
+/// Columns added after a table's first release, for a database an earlier
+/// gateway created: `schema.sql` creates a table only when it is missing, so
+/// it never adds a column to one that exists.
+const ADDED_COLUMNS: [(&str, &str); 1] = [("cli_tools", "credential TEXT")];
+
+async fn add_missing_columns(pool: &sqlx::SqlitePool) -> Result<(), GatewayError> {
+    for (table, column) in ADDED_COLUMNS {
+        let name = column.split_whitespace().next().unwrap_or(column);
+        let present: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{name}'"
+        )))
+        .fetch_optional(pool)
+        .await?;
+        if present.is_none() {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE {table} ADD COLUMN {column}"
+            )))
+            .execute(pool)
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -297,15 +322,16 @@ impl EphemeralCliToolRepository for SqliteStore {
         tool.validate()?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"INSERT INTO cli_tools
-            (name, description, docker_image, allowed_subcommands, require_semantic_judge, default_timeout_seconds, registry_credential_path, tenant_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (name, description, docker_image, allowed_subcommands, require_semantic_judge, default_timeout_seconds, registry_credential_path, credential, tenant_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT {} DO UPDATE SET
               description = excluded.description,
               docker_image = excluded.docker_image,
               allowed_subcommands = excluded.allowed_subcommands,
               require_semantic_judge = excluded.require_semantic_judge,
               default_timeout_seconds = excluded.default_timeout_seconds,
-              registry_credential_path = excluded.registry_credential_path"#,
+              registry_credential_path = excluded.registry_credential_path,
+              credential = excluded.credential"#,
             name_conflict_target(tool.tenant_id.as_deref())
         )))
         .bind(tool.name)
@@ -319,6 +345,7 @@ impl EphemeralCliToolRepository for SqliteStore {
                 .map(|v| serde_json::to_string(&v))
                 .transpose()?,
         )
+        .bind(tool.credential.map(|v| serde_json::to_string(&v)).transpose()?)
         .bind(tool.tenant_id)
         .execute(&self.pool)
         .await?;
@@ -331,7 +358,7 @@ impl EphemeralCliToolRepository for SqliteStore {
         name: &str,
     ) -> Result<Option<EphemeralCliTool>, GatewayError> {
         let row = sqlx::query(
-            "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge,default_timeout_seconds,registry_credential_path,tenant_id FROM cli_tools WHERE name=?1 AND (tenant_id=?2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
+            "SELECT name,description,docker_image,allowed_subcommands,require_semantic_judge,default_timeout_seconds,registry_credential_path,credential,tenant_id FROM cli_tools WHERE name=?1 AND (tenant_id=?2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
         )
         .bind(name)
         .bind(tenant)
@@ -378,6 +405,7 @@ impl EphemeralCliToolRepository for SqliteStore {
 
 fn cli_tool_from_row(row: sqlx::sqlite::SqliteRow) -> Result<EphemeralCliTool, GatewayError> {
     let registry_path: Option<String> = row.try_get("registry_credential_path")?;
+    let credential: Option<String> = row.try_get("credential")?;
     Ok(EphemeralCliTool {
         name: row.try_get("name")?,
         description: row.try_get("description")?,
@@ -390,6 +418,7 @@ fn cli_tool_from_row(row: sqlx::sqlite::SqliteRow) -> Result<EphemeralCliTool, G
         registry_credential_path: registry_path
             .map(|v| serde_json::from_str(&v))
             .transpose()?,
+        credential: credential.map(|v| serde_json::from_str(&v)).transpose()?,
         tenant_id: row.try_get("tenant_id")?,
     })
 }
@@ -628,6 +657,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         second.expect("the second connect reuses the schema it finds");
+    }
+
+    /// A database an earlier gateway made, whose `cli_tools` has no
+    /// `credential` column, gains it on connect, and a tool with a credential
+    /// saves and reads back (ADR-167 D11.2).
+    #[tokio::test]
+    async fn an_earlier_database_gains_the_cli_tool_credential_column() {
+        use crate::domain::{CliToolCredential, EphemeralCliTool, EphemeralCliToolRepository};
+        let dir = std::env::temp_dir().join(format!(
+            "aegis-seal-gateway-sqlite-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let url = format!("sqlite://{}", dir.join("gateway.db").display());
+        {
+            let options = <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(&url)
+                .expect("url")
+                .create_if_missing(true);
+            let pool = sqlx::SqlitePool::connect_with(options).await.expect("pool");
+            sqlx::query(
+                "CREATE TABLE cli_tools (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, description TEXT NOT NULL, docker_image TEXT NOT NULL, allowed_subcommands TEXT NOT NULL, require_semantic_judge INTEGER NOT NULL, default_timeout_seconds INTEGER NOT NULL, registry_credential_path TEXT, tenant_id TEXT)",
+            )
+            .execute(&pool)
+            .await
+            .expect("an earlier cli_tools");
+            pool.close().await;
+        }
+        let store = SqliteStore::new(&url).await.expect("connect");
+        let credential = CliToolCredential::TenantSecret {
+            path: "cloudflare/pages-deploy".to_string(),
+            field: "token".to_string(),
+            env: "CLOUDFLARE_API_TOKEN".to_string(),
+        };
+        store
+            .save(EphemeralCliTool {
+                name: "wrangler-pages-deploy".to_string(),
+                description: "deploy".to_string(),
+                docker_image: "example/wrangler@sha256:00".to_string(),
+                allowed_subcommands: vec!["pages".to_string()],
+                require_semantic_judge: false,
+                default_timeout_seconds: 60,
+                registry_credential_path: None,
+                credential: Some(credential.clone()),
+                tenant_id: Some("tenant-a".to_string()),
+            })
+            .await
+            .expect("save");
+        let read = EphemeralCliToolRepository::find_by_name(
+            &store,
+            Some("tenant-a"),
+            "wrangler-pages-deploy",
+        )
+        .await
+        .expect("read")
+        .expect("found");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read.credential, Some(credential));
     }
 
     /// **Active means status Active and not yet expired**, in the SQLite

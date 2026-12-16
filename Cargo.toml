@@ -69,6 +69,9 @@ prost-types = "0.14"
 tonic-prost = "0.14"
 utoipa = { version = "6", features = ["axum_extras", "chrono"] }
 utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
+hpke = { version = "0.13", default-features = false, features = ["alloc", "x25519", "std"] }
+zeroize = "1.9.2"
+rand_core = { version = "0.9", features = ["os_rng"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14"

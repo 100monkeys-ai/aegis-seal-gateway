@@ -12,12 +12,74 @@ pub struct EphemeralCliTool {
     pub require_semantic_judge: bool,
     pub default_timeout_seconds: u32,
     pub registry_credential_path: Option<CredentialResolutionPath>,
+    /// The secret the tool's container runs with, if any (ADR-167 D11.2).
+    #[serde(default)]
+    pub credential: Option<CliToolCredential>,
     /// Tenant that owns this CLI tool. `None` = system-global (visible to all tenants).
     pub tenant_id: Option<String>,
 }
 
+/// The secret a CLI tool's container runs with (AEGIS ADR-167 D11.2).
+///
+/// The registration names where the secret is, never its value. For each
+/// call the orchestrator reads it under the run's tenant and seals it to the
+/// gateway; the gateway sets it as `env` in the one container it starts for
+/// the call and scrubs it from the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub enum CliToolCredential {
+    /// `secrets/<path>#<field>` in the calling tenant's vault (ADR-150).
+    TenantSecret {
+        path: String,
+        field: String,
+        env: String,
+    },
+}
+
+impl CliToolCredential {
+    /// The environment variable the value is set as.
+    pub fn env(&self) -> &str {
+        match self {
+            Self::TenantSecret { env, .. } => env,
+        }
+    }
+
+    fn validate(&self) -> Result<(), GatewayError> {
+        let Self::TenantSecret { path, field, env } = self;
+        let segment_ok = |s: &str| {
+            !s.is_empty()
+                && s != "."
+                && s != ".."
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        if path.split('/').any(|s| !segment_ok(s)) {
+            return Err(GatewayError::Validation(
+                "credential.TenantSecret.path must be one or more '/'-separated segments of letters, digits, '-', '_' and '.'".to_string(),
+            ));
+        }
+        if !segment_ok(field) {
+            return Err(GatewayError::Validation(
+                "credential.TenantSecret.field must be letters, digits, '-', '_' and '.'"
+                    .to_string(),
+            ));
+        }
+        let mut chars = env.chars();
+        let env_ok = matches!(chars.next(), Some(c) if c.is_ascii_uppercase() || c == '_')
+            && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if !env_ok {
+            return Err(GatewayError::Validation(
+                "credential.TenantSecret.env must be an environment variable name: A-Z, 0-9 and '_', not starting with a digit".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl EphemeralCliTool {
     pub fn validate(&self) -> Result<(), GatewayError> {
+        if let Some(credential) = &self.credential {
+            credential.validate()?;
+        }
         if self.name.trim().is_empty() {
             return Err(GatewayError::Validation(
                 "EphemeralCliTool.name cannot be empty".to_string(),
@@ -65,6 +127,7 @@ mod tests {
             require_semantic_judge: true,
             default_timeout_seconds: 301,
             registry_credential_path: None,
+            credential: None,
             tenant_id: None,
         };
         assert!(tool.validate().is_err());
@@ -80,8 +143,52 @@ mod tests {
             require_semantic_judge: true,
             default_timeout_seconds: 60,
             registry_credential_path: None,
+            credential: None,
             tenant_id: None,
         };
         assert!(tool.validate().is_err());
+    }
+
+    fn with_credential(path: &str, field: &str, env: &str) -> EphemeralCliTool {
+        EphemeralCliTool {
+            name: "wrangler-pages-deploy".to_string(),
+            description: "deploy".to_string(),
+            docker_image: "example/wrangler@sha256:00".to_string(),
+            allowed_subcommands: vec!["pages".to_string()],
+            require_semantic_judge: false,
+            default_timeout_seconds: 60,
+            registry_credential_path: None,
+            credential: Some(CliToolCredential::TenantSecret {
+                path: path.to_string(),
+                field: field.to_string(),
+                env: env.to_string(),
+            }),
+            tenant_id: Some("tenant-a".to_string()),
+        }
+    }
+
+    #[test]
+    fn a_tenant_secret_names_a_vault_path_a_field_and_an_env_name() {
+        assert!(
+            with_credential("cloudflare/pages-deploy", "token", "CLOUDFLARE_API_TOKEN")
+                .validate()
+                .is_ok()
+        );
+        for (path, field, env) in [
+            ("../other-tenant", "token", "TOKEN"),
+            ("cloudflare//x", "token", "TOKEN"),
+            ("", "token", "TOKEN"),
+            ("cloudflare", "", "TOKEN"),
+            ("cloudflare", "a/b", "TOKEN"),
+            ("cloudflare", "token", "lower"),
+            ("cloudflare", "token", "1TOKEN"),
+            ("cloudflare", "token", "TO KEN"),
+            ("cloudflare", "token", ""),
+        ] {
+            assert!(
+                with_credential(path, field, env).validate().is_err(),
+                "accepted {path:?} {field:?} {env:?}"
+            );
+        }
     }
 }

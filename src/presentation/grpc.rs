@@ -841,6 +841,8 @@ mod tests {
             nfs_port: 2049,
             nfs_mount_port: 20048,
             cli_egress_network: None,
+            cli_egress_internal_network: None,
+            cli_egress_proxy_image: None,
             orchestrator_url: None,
             grpc_tls: None,
             seal_body_limit_bytes: crate::domain::config_manifest::DEFAULT_SEAL_BODY_LIMIT_BYTES,

@@ -29,6 +29,10 @@ pub struct GatewayConfig {
     pub nfs_mount_port: u16,
     /// See `GatewayCliConfig::egress_network`; blank is unset.
     pub cli_egress_network: Option<String>,
+    /// See `GatewayCliConfig::egress_internal_network`; blank is unset.
+    pub cli_egress_internal_network: Option<String>,
+    /// See `GatewayCliConfig::egress_proxy_image`; blank is unset.
+    pub cli_egress_proxy_image: Option<String>,
     /// Base URL of the aegis-orchestrator REST API (e.g. `http://orchestrator:8080`).
     /// Required for native tools that proxy volume/file operations.
     pub orchestrator_url: Option<String>,
@@ -136,6 +140,16 @@ impl GatewayConfig {
                 .spec
                 .cli
                 .egress_network
+                .filter(|value| !value.trim().is_empty()),
+            cli_egress_internal_network: manifest
+                .spec
+                .cli
+                .egress_internal_network
+                .filter(|value| !value.trim().is_empty()),
+            cli_egress_proxy_image: manifest
+                .spec
+                .cli
+                .egress_proxy_image
                 .filter(|value| !value.trim().is_empty()),
             orchestrator_url: manifest
                 .spec

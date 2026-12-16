@@ -3,7 +3,10 @@
 # version (its RUST_VERSION is 1.98.1), by digest, so nothing is downloaded but
 # the file's components, and on bookworm so the binary's glibc (2.36) matches
 # the debian:bookworm-slim runtime stage. Move it with rust-toolchain.toml.
-FROM rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS builder
+# Both stages pull from public.ecr.aws/docker/library, which serves the Docker
+# Official Images with the same digests, never from docker.io, whose anonymous
+# pulls are rate limited (scripts/ci/base-images.sh refuses one).
+FROM public.ecr.aws/docker/library/rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS builder
 WORKDIR /workspace
 COPY aegis-seal-gateway/ ./aegis-seal-gateway/
 COPY aegis-proto/ ./aegis-proto/
@@ -14,7 +17,7 @@ ARG AEGIS_BUILD_COMMIT=""
 ENV AEGIS_BUILD_COMMIT=${AEGIS_BUILD_COMMIT}
 RUN cargo build --release --locked
 
-FROM debian:bookworm-slim
+FROM public.ecr.aws/docker/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     podman \

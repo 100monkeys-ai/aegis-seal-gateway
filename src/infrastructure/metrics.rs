@@ -68,8 +68,11 @@ const BUILD_COMMIT: Option<&str> = option_env!("AEGIS_BUILD_COMMIT");
 /// The labels of the `aegis_gateway_build_info` gauge: which build this
 /// gateway runs. The commit is `unknown` for a build that names none.
 fn build_info_labels(version: &str, commit: Option<&str>) -> Vec<metrics::Label> {
-    let _ = (version, commit);
-    Vec::new()
+    let commit = commit.filter(|c| !c.is_empty()).unwrap_or("unknown");
+    vec![
+        metrics::Label::new("version", version.to_string()),
+        metrics::Label::new("commit", commit.to_string()),
+    ]
 }
 
 /// Pre-register metric descriptors so they appear in scrapes before the first

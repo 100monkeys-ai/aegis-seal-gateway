@@ -643,6 +643,8 @@ mod tests {
             seal_jwt_public_key_pem: String::new(),
             seal_jwt_issuer: "seal-issuer".to_string(),
             seal_jwt_audience: "seal-audience".to_string(),
+            seal_jwt_jwks: None,
+            seal_jwt_jwks_issuer: String::new(),
             openbao_addr: None,
             openbao_token: None,
             openbao_kv_mount: "secret".to_string(),

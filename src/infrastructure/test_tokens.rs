@@ -73,6 +73,29 @@ pub fn untrusted_key() -> &'static TestKey {
     KEY.get_or_init(generate)
 }
 
+/// The key the orchestrator publishes in its SEAL JWKS (AEGIS: the JWKS
+/// roll), distinct from the pinned key.
+pub fn published_key() -> &'static TestKey {
+    static KEY: OnceLock<TestKey> = OnceLock::new();
+    KEY.get_or_init(generate)
+}
+
+/// A JWKS document publishing `key` under `kid`.
+pub fn jwks_of(key: &TestKey, kid: &str) -> Value {
+    serde_json::json!({
+        "keys": [{ "kty": "RSA", "kid": kid, "alg": "RS256", "use": "sig", "n": key.n, "e": key.e }]
+    })
+}
+
+/// Sign `claims` with RS256 under `key`, its header carrying `kid` or none.
+pub fn sign_rs256_kid(key: &TestKey, kid: Option<&str>, claims: &Value) -> String {
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = kid.map(str::to_string);
+    let encoding_key =
+        EncodingKey::from_rsa_pem(key.private_pem.as_bytes()).expect("encoding key from PEM");
+    encode(&header, claims, &encoding_key).expect("sign RS256 token")
+}
+
 /// The JWKS document that publishes the trusted key.
 pub fn trusted_jwks() -> Value {
     let key = trusted_key();
@@ -367,6 +390,8 @@ pub fn gateway_config_trusting_test_keys(
         seal_jwt_public_key_pem: trusted_key().public_pem.clone(),
         seal_jwt_issuer: TRUSTED_ISSUER.to_string(),
         seal_jwt_audience: ACCEPTED_AUDIENCE.to_string(),
+        seal_jwt_jwks: None,
+        seal_jwt_jwks_issuer: String::new(),
         openbao_addr: None,
         openbao_token: None,
         openbao_kv_mount: "secret".to_string(),

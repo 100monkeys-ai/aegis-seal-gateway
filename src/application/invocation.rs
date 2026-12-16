@@ -153,10 +153,9 @@ impl InvocationService {
         let call = verify_and_extract(
             &envelope,
             &session.public_key_b64,
-            &self.config.seal_jwt_public_key_pem,
-            &self.config.seal_jwt_issuer,
-            &self.config.seal_jwt_audience,
+            &self.config.seal_token_trust(),
         )
+        .await
         .inspect_err(|e| {
             // Signature-related rejection emits a dedicated outcome label;
             // `aegis_seal_signature_failures_total` is incremented inside

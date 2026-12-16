@@ -52,8 +52,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          # ADR-158 server_url contract on main (aegis-proto PR 34).
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          # ADR-167 D11.2 sealed_credential contract on main (aegis-proto PR 38).
+          ref: c40f554df340ea70fb43816860314ffdd7ae47e9
           path: aegis-proto
 
       - name: Install Rust toolchain

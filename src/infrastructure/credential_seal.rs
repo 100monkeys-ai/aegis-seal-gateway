@@ -101,7 +101,7 @@ fn b64() -> base64::engine::GeneralPurpose {
 impl CredentialKey {
     /// A new key, from the operating system's randomness.
     pub fn generate() -> Self {
-        let (private, public) = Kem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
+        let (private, public) = Kem::gen_keypair();
         Self { private, public }
     }
 
@@ -161,13 +161,12 @@ pub fn seal(
         .map_err(|e| GatewayError::Validation(format!("credential key is not base64: {e}")))?;
     let public = <Kem as hpke::Kem>::PublicKey::from_bytes(&public)
         .map_err(|_| GatewayError::Validation("credential key is not an X25519 key".into()))?;
-    let (enc, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, Kem, _>(
+    let (enc, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, Kem>(
         &hpke::OpModeS::Base,
         &public,
         INFO,
         value.as_bytes(),
         &call.aad(),
-        &mut rand_core::UnwrapErr(rand_core::OsRng),
     )
     .map_err(|e| GatewayError::Internal(format!("sealing failed: {e}")))?;
     Ok(SealedCredential {

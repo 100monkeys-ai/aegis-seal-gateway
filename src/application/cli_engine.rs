@@ -159,6 +159,12 @@ impl CliEngine {
             SemanticDecision::Allowed => {}
         }
 
+        // The tool's tenant secret, opened before anything runs (ADR-167
+        // D11.2). It lives in this value, zeroed on drop, and in the
+        // container CLI's environment; never in an argument, a log, an event
+        // or the answer.
+        let secret = self.open_credential(&tool, &invocation, tenant)?;
+
         let registry_for_logout = if let Some(path) = &tool.registry_credential_path {
             let resolution_path_label = credential_path_label(path);
             let target_service = credential_path_target_service(path);
@@ -255,6 +261,13 @@ impl CliEngine {
             ));
         }
         cmd.arg("-w").arg("/workspace");
+        if let Some((name, value)) = &secret {
+            // By name only: the container CLI reads the value from its own
+            // environment, so it is not on any command line.
+            cmd.arg("--env")
+                .arg(name.as_str())
+                .env(name.as_str(), value.as_str());
+        }
 
         cmd.arg(&tool.docker_image)
             .arg(&invocation.command)
@@ -294,6 +307,10 @@ impl CliEngine {
         }
 
         let (mut stdout, mut stderr, status_res) = run_output;
+        if let Some((_, value)) = &secret {
+            stdout = scrub(&stdout, value.as_bytes());
+            stderr = scrub(&stderr, value.as_bytes());
+        }
         if stdout.len() > 1_048_576 {
             stdout.truncate(1_048_576);
         }
@@ -326,6 +343,70 @@ impl CliEngine {
             "stderr": String::from_utf8_lossy(&stderr).to_string()
         }))
     }
+}
+
+impl CliEngine {
+    /// The tool's secret, as `(env, value)`, opened from the call's sealed
+    /// credential; `None` for a tool that names none. Refused when a tool
+    /// that names one gets none, when the value was sealed to another key or
+    /// for another call, and when a tool that names none is handed one.
+    fn open_credential(
+        &self,
+        tool: &crate::domain::EphemeralCliTool,
+        invocation: &CliInvocation,
+        tenant: Option<&str>,
+    ) -> Result<Option<(String, zeroize::Zeroizing<String>)>, GatewayError> {
+        use crate::infrastructure::credential_seal::CallBinding;
+        use crate::infrastructure::errors::RefusalCode;
+        match (&tool.credential, &invocation.sealed_credential) {
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err(GatewayError::refused(
+                RefusalCode::InvalidArguments,
+                format!(
+                    "CLI tool '{}' runs with no credential; the call carries one.",
+                    tool.name
+                ),
+            )),
+            (Some(_), None) => Err(GatewayError::refused(
+                RefusalCode::CredentialMissing,
+                format!(
+                    "CLI tool '{}' runs with its tenant secret, and the call carries none.",
+                    tool.name
+                ),
+            )),
+            (Some(credential), Some(sealed)) => {
+                let value = self.credential_key.open(
+                    sealed,
+                    CallBinding {
+                        execution_id: &invocation.execution_id,
+                        tool_name: &invocation.tool_name,
+                        tenant_id: tenant.unwrap_or(""),
+                    },
+                )?;
+                Ok(Some((credential.env().to_string(), value)))
+            }
+        }
+    }
+}
+
+/// `output` with every occurrence of `secret` replaced by `[REDACTED]`.
+fn scrub(output: &[u8], secret: &[u8]) -> Vec<u8> {
+    const MARK: &[u8] = b"[REDACTED]";
+    if secret.is_empty() {
+        return output.to_vec();
+    }
+    let mut out = Vec::with_capacity(output.len());
+    let mut i = 0;
+    while i < output.len() {
+        if output[i..].starts_with(secret) {
+            out.extend_from_slice(MARK);
+            i += secret.len();
+        } else {
+            out.push(output[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 fn credential_path_label(path: &CredentialResolutionPath) -> &'static str {

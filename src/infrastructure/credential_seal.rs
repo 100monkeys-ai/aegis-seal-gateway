@@ -17,7 +17,7 @@ use base64::Engine;
 use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
 use hpke::kem::X25519HkdfSha256;
-use hpke::{Deserializable, Kem as _, OpModeR, OpModeS, Serializable};
+use hpke::{Deserializable, Kem as _, OpModeR, Serializable};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -144,6 +144,7 @@ impl CredentialKey {
 
 /// Seal `value` for `call` to the published `key`: what the orchestrator
 /// does (ADR-167 D11.2), here for tests and as the reference.
+#[cfg(test)]
 pub fn seal(
     key: &PublishedCredentialKey,
     call: CallBinding<'_>,
@@ -161,7 +162,7 @@ pub fn seal(
     let public = <Kem as hpke::Kem>::PublicKey::from_bytes(&public)
         .map_err(|_| GatewayError::Validation("credential key is not an X25519 key".into()))?;
     let (enc, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, Kem, _>(
-        &OpModeS::Base,
+        &hpke::OpModeS::Base,
         &public,
         INFO,
         value.as_bytes(),

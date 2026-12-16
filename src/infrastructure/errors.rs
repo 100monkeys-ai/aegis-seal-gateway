@@ -253,6 +253,7 @@ impl GatewayError {
     }
 
     /// The code of a refusal; `None` for any other error.
+    #[cfg(test)]
     pub fn refusal_code(&self) -> Option<RefusalCode> {
         match self {
             Self::Refused { code, .. } => Some(*code),

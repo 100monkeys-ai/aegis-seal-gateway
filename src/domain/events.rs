@@ -67,6 +67,10 @@ pub enum GatewayEvent {
         command: String,
         args: Vec<String>,
         tenant_id: Option<String>,
+        /// The hosts the tool declares it reaches (ADR-167 D11.3); empty
+        /// when it ran with no network.
+        #[serde(default)]
+        egress_hosts: Vec<String>,
         started_at: DateTime<Utc>,
     },
     CliToolInvocationCompleted {

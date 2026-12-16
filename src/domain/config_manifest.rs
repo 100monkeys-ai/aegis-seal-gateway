@@ -152,6 +152,11 @@ pub struct GatewayCliConfig {
     pub nfs_port: u16,
     #[serde(default = "default_nfs_mount_port")]
     pub nfs_mount_port: u16,
+    /// The container network a CLI tool that reaches the network runs on,
+    /// under a security context whose `cli_egress` is `open` (ADR-167
+    /// D11.3). Unset: such a tool is refused before it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_network: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +237,7 @@ impl Default for GatewayCliConfig {
             nfs_server_host: default_nfs_server_host(),
             nfs_port: default_nfs_port(),
             nfs_mount_port: default_nfs_mount_port(),
+            egress_network: None,
         }
     }
 }
@@ -447,6 +453,9 @@ impl SealGatewayConfigManifest {
             if let Ok(parsed) = value.parse::<u16>() {
                 self.spec.cli.nfs_mount_port = parsed;
             }
+        }
+        if let Ok(value) = std::env::var("SEAL_GATEWAY_CLI_EGRESS_NETWORK") {
+            self.spec.cli.egress_network = Some(value);
         }
         if let Ok(value) = std::env::var("SEAL_GATEWAY_UI_ENABLED") {
             self.spec.ui.enabled = !value.eq_ignore_ascii_case("false");

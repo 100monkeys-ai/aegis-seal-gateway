@@ -322,6 +322,7 @@ impl InvocationService {
                 .invoke(CliInvocation {
                     execution_id: call.exec_id,
                     security_context: session.security_context,
+                    cli_egress: security_context.cli_egress,
                     tool_name: call.tool_name,
                     command,
                     args,
@@ -442,6 +443,7 @@ impl InvocationService {
                 .invoke(CliInvocation {
                     execution_id: execution_id.to_string(),
                     security_context: "internal".to_string(),
+                    cli_egress: security_context.cli_egress,
                     tool_name: tool_name.to_string(),
                     command,
                     args: cli_args,

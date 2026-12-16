@@ -379,6 +379,7 @@ pub fn gateway_config_trusting_test_keys(
         nfs_server_host: "127.0.0.1".to_string(),
         nfs_port: 2049,
         nfs_mount_port: 20048,
+        cli_egress_network: None,
         orchestrator_url: None,
         grpc_tls: None,
         seal_body_limit_bytes: crate::domain::config_manifest::DEFAULT_SEAL_BODY_LIMIT_BYTES,

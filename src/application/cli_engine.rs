@@ -33,6 +33,8 @@ pub struct CliEngine {
 pub struct CliInvocation {
     pub execution_id: String,
     pub security_context: String,
+    /// The CLI egress of `security_context`, as resolved for the call.
+    pub cli_egress: crate::domain::CliEgress,
     pub tool_name: String,
     pub command: String,
     pub args: Vec<String>,
@@ -224,6 +226,7 @@ impl CliEngine {
                     command: invocation.command.clone(),
                     args: invocation.args.clone(),
                     tenant_id: invocation.tenant_id.clone(),
+                    egress_hosts: Vec::new(),
                     started_at: chrono::Utc::now(),
                 })?,
             )
@@ -554,6 +557,7 @@ mod tests {
                 .await
                 .values()
                 .map(|tool| EphemeralCliToolSummary {
+                    egress_hosts: tool.egress_hosts.clone(),
                     name: tool.name.clone(),
                     description: tool.description.clone(),
                     docker_image: tool.docker_image.clone(),
@@ -609,6 +613,7 @@ mod tests {
             nfs_server_host: "127.0.0.1".to_string(),
             nfs_port: 2049,
             nfs_mount_port: 20048,
+            cli_egress_network: None,
             orchestrator_url: None,
             grpc_tls: None,
             seal_body_limit_bytes: crate::domain::config_manifest::DEFAULT_SEAL_BODY_LIMIT_BYTES,
@@ -620,6 +625,7 @@ mod tests {
     async fn cli_registry_human_delegated_rejected_without_context_capability() {
         let repo = Arc::new(InMemoryCliToolRepo::default());
         repo.save(EphemeralCliTool {
+            egress_hosts: vec![],
             name: "terraform".to_string(),
             description: "infra cli".to_string(),
             docker_image: "mcp/terraform:1.9".to_string(),
@@ -648,6 +654,7 @@ mod tests {
             .invoke(CliInvocation {
                 execution_id: "exec-1".to_string(),
                 security_context: "zaru-free".to_string(),
+                cli_egress: Default::default(),
                 tool_name: "terraform".to_string(),
                 command: "plan".to_string(),
                 args: vec![],
@@ -671,6 +678,7 @@ mod tests {
 
     fn cli_tool_fixture() -> EphemeralCliTool {
         EphemeralCliTool {
+            egress_hosts: vec![],
             name: "terraform".to_string(),
             description: "infra cli".to_string(),
             docker_image: "mcp/terraform:1.9".to_string(),
@@ -691,6 +699,7 @@ mod tests {
         CliInvocation {
             execution_id: "exec-1".to_string(),
             security_context: "internal".to_string(),
+            cli_egress: Default::default(),
             tool_name: "terraform".to_string(),
             command: "plan".to_string(),
             args: vec![],
@@ -887,6 +896,14 @@ mod tenant_secret_tests {
 
     impl Rig {
         async fn new(credential: Option<CliToolCredential>) -> Self {
+            Self::with(credential, Vec::new(), None).await
+        }
+
+        async fn with(
+            credential: Option<CliToolCredential>,
+            egress_hosts: Vec<String>,
+            egress_network: Option<&str>,
+        ) -> Self {
             let dir = std::env::temp_dir().join(format!("gw-cli-secret-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).expect("temp dir");
             let cli = dir.join("container-cli");
@@ -903,6 +920,7 @@ mod tenant_secret_tests {
             let tools = Arc::new(Tools::default());
             tools
                 .save(EphemeralCliTool {
+                    egress_hosts,
                     name: "wrangler-pages-deploy".to_string(),
                     description: "deploy".to_string(),
                     docker_image: "example/wrangler@sha256:00".to_string(),
@@ -917,6 +935,7 @@ mod tenant_secret_tests {
                 .expect("seed");
             let mut config = super::tests_config();
             config.container_cli = cli.display().to_string();
+            config.cli_egress_network = egress_network.map(ToString::to_string);
             let key = Arc::new(CredentialKey::generate());
             let events = Arc::new(Events::default());
             let engine = CliEngine::new(
@@ -952,6 +971,7 @@ mod tenant_secret_tests {
             CliInvocation {
                 execution_id: "exec-1".to_string(),
                 security_context: "internal".to_string(),
+                cli_egress: Default::default(),
                 tool_name: "wrangler-pages-deploy".to_string(),
                 command: "pages".to_string(),
                 args: vec!["deploy".to_string(), "out".to_string()],
@@ -1067,5 +1087,87 @@ mod tenant_secret_tests {
             "{err:?}"
         );
         assert!(!rig.ran());
+    }
+
+    // ── Egress (ADR-167 D11.3) ──
+
+    const EGRESS_NETWORK: &str = "aegis-cli-egress";
+
+    fn egress(mode: crate::domain::CliEgressMode) -> crate::domain::CliEgress {
+        crate::domain::CliEgress { mode }
+    }
+
+    fn network_of(rig: &Rig) -> String {
+        let args = rig.read("args");
+        let mut lines = args.lines();
+        while let Some(line) = lines.next() {
+            if line == "--network" {
+                return lines.next().unwrap_or_default().to_string();
+            }
+        }
+        panic!("no --network in {args}");
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_declares_its_hosts_reaches_the_network_under_an_open_context() {
+        let rig = Rig::with(
+            None,
+            vec!["api.cloudflare.com".to_string()],
+            Some(EGRESS_NETWORK),
+        )
+        .await;
+        let mut invocation = rig.invocation(None);
+        invocation.cli_egress = egress(crate::domain::CliEgressMode::Open);
+        rig.engine.invoke(invocation).await.expect("the tool runs");
+        assert_eq!(network_of(&rig), EGRESS_NETWORK);
+        let events = rig.events.0.lock().await.join("\n");
+        assert!(
+            events.contains(r#""egress_hosts":["api.cloudflare.com"]"#),
+            "the started event records the declared hosts: {events}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_declares_no_hosts_runs_with_no_network_even_under_an_open_context() {
+        let rig = Rig::with(None, Vec::new(), Some(EGRESS_NETWORK)).await;
+        let mut invocation = rig.invocation(None);
+        invocation.cli_egress = egress(crate::domain::CliEgressMode::Open);
+        rig.engine.invoke(invocation).await.expect("the tool runs");
+        assert_eq!(network_of(&rig), "none");
+    }
+
+    #[tokio::test]
+    async fn a_context_with_no_egress_refuses_a_tool_that_reaches_the_network_before_it_runs() {
+        let rig = Rig::with(
+            None,
+            vec!["api.cloudflare.com".to_string()],
+            Some(EGRESS_NETWORK),
+        )
+        .await;
+        let err = rig
+            .engine
+            .invoke(rig.invocation(None))
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            err.refusal_code(),
+            Some(RefusalCode::EgressNotAllowed),
+            "{err}"
+        );
+        assert!(!rig.ran(), "the container started");
+    }
+
+    #[tokio::test]
+    async fn a_gateway_with_no_egress_network_refuses_a_tool_that_reaches_the_network() {
+        let rig = Rig::with(None, vec!["api.cloudflare.com".to_string()], None).await;
+        let mut invocation = rig.invocation(None);
+        invocation.cli_egress = egress(crate::domain::CliEgressMode::Open);
+        let err = rig.engine.invoke(invocation).await.expect_err("refused");
+        assert_eq!(
+            err.refusal_code(),
+            Some(RefusalCode::EgressNotConfigured),
+            "{err}"
+        );
+        assert!(!rig.ran(), "the container started");
     }
 }

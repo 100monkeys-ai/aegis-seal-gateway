@@ -381,6 +381,7 @@ impl EphemeralCliToolRepository for SqliteStore {
         rows.into_iter()
             .map(|row| {
                 Ok(EphemeralCliToolSummary {
+                    egress_hosts: Vec::new(),
                     name: row.try_get("name")?,
                     description: row.try_get("description")?,
                     docker_image: row.try_get("docker_image")?,
@@ -407,6 +408,7 @@ fn cli_tool_from_row(row: sqlx::sqlite::SqliteRow) -> Result<EphemeralCliTool, G
     let registry_path: Option<String> = row.try_get("registry_credential_path")?;
     let credential: Option<String> = row.try_get("credential")?;
     Ok(EphemeralCliTool {
+        egress_hosts: Vec::new(),
         name: row.try_get("name")?,
         description: row.try_get("description")?,
         docker_image: row.try_get("docker_image")?,
@@ -576,6 +578,7 @@ impl SecurityContextRepository for SqliteStore {
         .await?;
         row.map(|r| {
             Ok(SecurityContext {
+                cli_egress: Default::default(),
                 name: r.try_get("name")?,
                 capabilities: serde_json::from_str(&r.try_get::<String, _>("capabilities")?)?,
                 deny_list: serde_json::from_str(&r.try_get::<String, _>("deny_list")?)?,
@@ -599,6 +602,7 @@ impl SecurityContextRepository for SqliteStore {
         rows.into_iter()
             .map(|row| {
                 Ok(SecurityContext {
+                    cli_egress: Default::default(),
                     name: row.try_get("name")?,
                     capabilities: serde_json::from_str(&row.try_get::<String, _>("capabilities")?)?,
                     deny_list: serde_json::from_str(&row.try_get::<String, _>("deny_list")?)?,
@@ -692,6 +696,7 @@ mod tests {
         };
         store
             .save(EphemeralCliTool {
+                egress_hosts: vec![],
                 name: "wrangler-pages-deploy".to_string(),
                 description: "deploy".to_string(),
                 docker_image: "example/wrangler@sha256:00".to_string(),

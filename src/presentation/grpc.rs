@@ -837,6 +837,7 @@ mod tests {
             nfs_server_host: "127.0.0.1".to_string(),
             nfs_port: 2049,
             nfs_mount_port: 20048,
+            cli_egress_network: None,
             orchestrator_url: None,
             grpc_tls: None,
             seal_body_limit_bytes: crate::domain::config_manifest::DEFAULT_SEAL_BODY_LIMIT_BYTES,
@@ -1077,6 +1078,7 @@ mod invocation_tests {
         state
             .cli_tools
             .save(EphemeralCliTool {
+                egress_hosts: vec![],
                 name: "deploy".to_string(),
                 description: "deploy".to_string(),
                 docker_image: "example/deploy@sha256:00".to_string(),
@@ -1133,6 +1135,114 @@ mod invocation_tests {
             "the secret is in the answer"
         );
         assert!(answer.stdout.contains("[REDACTED]"), "{}", answer.stdout);
+    }
+
+    /// `InvokeCli` runs under the security context the call names, the
+    /// run's own, resolved in the call's tenant (ADR-167 D11.3): a tool that
+    /// declares its hosts reaches the network only under a context whose
+    /// `cli_egress` is open, and a name the tenant does not hold is refused.
+    #[tokio::test]
+    async fn invoke_cli_runs_under_the_security_context_the_call_names() {
+        use crate::domain::{
+            Capability, CliEgress, CliEgressMode, EphemeralCliTool, SecurityContext,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("gw-grpc-egress-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let cli = dir.join("container-cli");
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{d}/args'\n",
+                d = dir.display()
+            ),
+        )
+        .expect("stand-in");
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let url = format!("sqlite://{}", dir.join("gateway.db").display());
+        let mut config = gateway_config_trusting_test_keys(&url);
+        config.container_cli = cli.display().to_string();
+        config.cli_egress_network = Some("aegis-cli-egress".to_string());
+        let (state, _jti) = crate::build_state(config).await.expect("build state");
+        state
+            .cli_tools
+            .save(EphemeralCliTool {
+                name: "deploy".to_string(),
+                description: "deploy".to_string(),
+                docker_image: "example/deploy@sha256:00".to_string(),
+                allowed_subcommands: vec!["run".to_string()],
+                require_semantic_judge: false,
+                default_timeout_seconds: 30,
+                registry_credential_path: None,
+                credential: None,
+                egress_hosts: vec!["api.cloudflare.com".to_string()],
+                tenant_id: Some("tenant-a".to_string()),
+            })
+            .await
+            .expect("register");
+        state
+            .security_contexts
+            .save(SecurityContext {
+                name: "deployer".to_string(),
+                capabilities: vec![Capability {
+                    tool_pattern: "*".to_string(),
+                    path_allowlist: None,
+                    command_allowlist: None,
+                    subcommand_allowlist: None,
+                    domain_allowlist: None,
+                    max_response_size: None,
+                    rate_limit: None,
+                }],
+                deny_list: vec![],
+                description: "deploys".to_string(),
+                tenant_id: Some("tenant-a".to_string()),
+                cli_egress: CliEgress {
+                    mode: CliEgressMode::Open,
+                },
+            })
+            .await
+            .expect("context");
+        let service = GatewayGrpcService::new(state);
+        let call = |security_context: &str| proto::InvokeCliRequest {
+            execution_id: "exec-1".to_string(),
+            tool_name: "deploy".to_string(),
+            subcommand: "run".to_string(),
+            fsal_mounts: vec![proto::FsalMount {
+                volume_id: "vol-1".to_string(),
+                mount_path: "/workspace".to_string(),
+                read_only: true,
+                remote_path: "/exec-1/vol-1".to_string(),
+            }],
+            tenant_id: "tenant-a".to_string(),
+            security_context: security_context.to_string(),
+            ..Default::default()
+        };
+
+        let deployed = service.invoke_cli(operator_request(call("deployer"))).await;
+        let args = std::fs::read_to_string(dir.join("args")).unwrap_or_default();
+        let unknown = service
+            .invoke_cli(operator_request(call("no-such-context")))
+            .await;
+        let internal = service.invoke_cli(operator_request(call(""))).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        deployed.expect("the tool runs under the run's context");
+        assert!(
+            args.contains("--network\naegis-cli-egress\n"),
+            "the container is not on the egress network: {args}"
+        );
+        let unknown = unknown.expect_err("an unknown context is refused");
+        assert_eq!(unknown.code(), tonic::Code::NotFound, "{unknown:?}");
+        let internal = internal.expect_err("`internal` allows no egress");
+        assert_eq!(
+            internal
+                .metadata()
+                .get("seal-refusal-code")
+                .map(|v| v.to_str().unwrap_or_default()),
+            Some("EGRESS_NOT_ALLOWED"),
+            "{internal:?}"
+        );
     }
 
     #[test]

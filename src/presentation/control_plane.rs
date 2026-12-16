@@ -377,6 +377,7 @@ pub async fn register_cli_tool(
     Json(req): Json<RegisterCliToolRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let tool = EphemeralCliTool {
+        egress_hosts: vec![],
         name: req.name,
         description: req.description,
         docker_image: req.docker_image,
@@ -816,6 +817,7 @@ pub async fn upsert_security_context(
     state
         .security_contexts
         .save(SecurityContext {
+            cli_egress: Default::default(),
             name: req.name,
             capabilities: req.capabilities,
             deny_list: req.deny_list,

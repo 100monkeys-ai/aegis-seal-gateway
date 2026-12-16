@@ -109,6 +109,7 @@ mod tests {
     async fn allowlist_rejects_non_permitted_subcommand() {
         let gate = SemanticGate::new(None);
         let tool = EphemeralCliTool {
+            egress_hosts: vec![],
             name: "terraform".to_string(),
             description: "infra".to_string(),
             docker_image: "mcp/terraform:1.9".to_string(),

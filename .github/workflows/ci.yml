@@ -44,9 +44,10 @@ jobs:
       - name: Clippy
         working-directory: aegis-seal-gateway
         run: cargo clippy --all-targets --locked -- -D warnings
-      # No image is built on a base pulled from Docker Hub
-      # (scripts/ci/base-images.sh, the same guard aegis-orchestrator runs).
-      - name: Base images off docker.io
+      # Every image is pulled from our registry, ghcr.io/100monkeys-ai, the
+      # mirror for a third-party one (scripts/ci/base-images.sh, the same
+      # guard aegis-orchestrator runs, which also reads BuildKit's image).
+      - name: Images from our registry
         working-directory: aegis-seal-gateway
         run: scripts/ci/base-images.sh
 

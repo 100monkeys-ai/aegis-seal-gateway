@@ -106,3 +106,17 @@ jobs:
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/seal_gateway_test
         run: cargo test --locked
+
+  # These tests require every third-party image to come from
+  # ghcr.io/100monkeys-ai/mirror, pinned by digest. The guard they call
+  # still allows public.ecr.aws, so this job is red until that guard is replaced.
+  images:
+    name: Base image guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: aegis-seal-gateway
+      - name: Guard tests
+        working-directory: aegis-seal-gateway
+        run: bash scripts/ci/tests/run.sh

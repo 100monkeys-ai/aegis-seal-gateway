@@ -44,9 +44,9 @@ jobs:
       - name: Clippy
         working-directory: aegis-seal-gateway
         run: cargo clippy --all-targets --locked -- -D warnings
-      # No image is built on a base pulled from Docker Hub
-      # (scripts/ci/base-images.sh, the same guard aegis-orchestrator runs).
-      - name: Base images off docker.io
+      # Every third-party image comes from ghcr.io/100monkeys-ai/mirror
+      # (scripts/ci/base-images.sh).
+      - name: Third-party images from the mirror
         working-directory: aegis-seal-gateway
         run: scripts/ci/base-images.sh
 
@@ -71,7 +71,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/postgres:16@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -108,8 +108,7 @@ jobs:
         run: cargo test --locked
 
   # These tests require every third-party image to come from
-  # ghcr.io/100monkeys-ai/mirror, pinned by digest. The guard they call
-  # still allows public.ecr.aws, so this job is red until that guard is replaced.
+  # ghcr.io/100monkeys-ai/mirror, pinned by digest.
   images:
     name: Base image guard
     runs-on: ubuntu-latest

@@ -2,73 +2,112 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026 100monkeys.ai
 #
-# No image is built on a base pulled from Docker Hub. An anonymous pull from
-# docker.io is rate limited, and on 2026-12-16 it refused the runtime image's
-# `FROM ubuntu:24.04` twice ("too many requests", then "unable to retrieve
-# auth token"), so main's image was neither built nor deployed. Every base
-# names its registry in full: public.ecr.aws/docker/library/<image> serves
-# the Docker Official Images anonymously, with the same digests.
+# Every third-party image is pulled from our own mirror,
+# ghcr.io/100monkeys-ai/mirror/<registry-host>/<path> (100monkeys-ai/image-mirror),
+# never from its upstream registry. An anonymous pull from docker.io is rate
+# limited: on 2026-12-16 it refused the runtime image's `FROM ubuntu:24.04`
+# twice, so main's image was neither built nor deployed. public.ecr.aws then
+# answered CI's anonymous pulls with 429 (`toomanyrequests`), failing the
+# test runs of 2026-12-17 before their tests ran. The mirror holds each
+# upstream digest unchanged, all architectures, and serves it anonymously.
 #
-# A `FROM` names `scratch`, an earlier stage, an `${ARG}` this file declares,
-# or an image whose first path component is a registry host (it holds a `.`
-# or a `:`, or is `localhost`) other than docker.io. The default of every
-# `ARG` whose name holds IMAGE or BASE is held to the same rule. A short name
-# such as `ubuntu:24.04` resolves to docker.io and is refused.
+# An image reference passes when it is `scratch`, an earlier stage, an
+# `${ARG}` its Dockerfile declares, or is under ghcr.io/100monkeys-ai/: our
+# own images and the mirror. Any other registry (docker.io, a short name such
+# as `ubuntu:24.04` that resolves to it, public.ecr.aws, quay.io) is refused.
 #
-# A workflow's `image:` (a service or job container) is held to the same
-# rule: the same outage refused CI's postgres service containers.
+# Checked:
+# - every Dockerfile `FROM`, and the default of every `ARG` whose name holds
+#   IMAGE or BASE;
+# - every `image:` in a YAML file (a workflow's service or job container, the
+#   stack's runtime registry, a built-in workflow's step), where a template
+#   (`${{ }}`, `{{ }}`) is checked only for the literal it falls back to
+#   (`{{{default input.x "REF"}}}`), and the `default:` of every input whose
+#   name ends in `image`;
+# - every BuildKit image a workflow's setup-buildx step names
+#   (`driver-opts: image=REF`);
+# - every Rust `const` whose name ends in IMAGE, where a repository has Rust.
 #
-# In:  the files to check as arguments, a `.yml` or `.yaml` read as a
-#      workflow and any other as a Dockerfile; none checks every Dockerfile*
-#      and Containerfile* under the current directory (target/, worktrees/,
-#      node_modules/ and .git/ excluded) and every .github/workflows/*.yml.
+# In:  the files to check as arguments (a `.yml`/`.yaml` read as YAML, an
+#      `.rs` as Rust, any other as a Dockerfile); none checks every
+#      Dockerfile* and Containerfile* under the current directory (target/,
+#      worktrees/, node_modules/ and .git/ excluded) and every
+#      .github/workflows/*.yml. The same guard as aegis-orchestrator's.
 # Out: one ::error:: line per refused reference, naming file and line; exit
 #      1 if there is any, 0 otherwise.
 set -euo pipefail
 
-# Whether REF names a registry other than Docker Hub.
+# The registry prefix every image is pulled under.
+OURS="ghcr.io/100monkeys-ai/"
+
+# Whether REF is pulled from our own registry: one of our images, or the
+# mirror of a third-party one. A `model:<name>` reference is no registry's:
+# the runtime resolves it to a model image it builds (MODEL_IMAGE_PREFIX).
 qualified() {
-    local ref="$1" host
-    [[ "$ref" == */* ]] || return 1
-    host="${ref%%/*}"
-    [[ "$host" == *.* || "$host" == *:* || "$host" == localhost ]] || return 1
-    case "$host" in
-        docker.io | index.docker.io | registry-1.docker.io | registry.hub.docker.com) return 1 ;;
-    esac
-    return 0
+    [[ "$1" == "$OURS"* || "$1" == model:* ]]
 }
 
-files=("$@")
-if [[ ${#files[@]} -eq 0 ]]; then
-    mapfile -t files < <(find . \( -path ./target -o -path ./worktrees -o -path ./.git -o -path '*/node_modules' \) -prune -o \
-        -type f \( -name 'Dockerfile*' -o -name 'Containerfile*' \) -print | sort)
-    if [[ -d .github/workflows ]]; then
-        mapfile -t -O "${#files[@]}" files < <(find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
-    fi
-fi
-
 refused=0
-for file in "${files[@]}"; do
-    if [[ "$file" == *.yml || "$file" == *.yaml ]]; then
-        n=0
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            n=$((n + 1))
-            line="${line%$'\r'}"
-            if [[ "$line" =~ ^[[:space:]]*(-[[:space:]]+)?image:[[:space:]]*[\"\']?([^\"\'[:space:]#]+) ]]; then
-                image="${BASH_REMATCH[2]}"
-                # An expression names its image elsewhere.
-                # shellcheck disable=SC2016
-                [[ "$image" == *'${{'* ]] && continue
-                if ! qualified "$image"; then
-                    echo "::error file=$file,line=$n::image: $image is not a fully qualified image off docker.io; name its registry, e.g. public.ecr.aws/docker/library/$image"
-                    refused=1
+
+# check FILE LINE WHAT REF: refuse REF unless qualified.
+check() {
+    qualified "$4" && return 0
+    echo "::error file=$1,line=$2::$3 $4 is not pulled from ${OURS}; name its mirror, ${OURS}mirror/<registry-host>/<path>@sha256:<digest> (add it to 100monkeys-ai/image-mirror's images.yaml if it is not there)"
+    refused=1
+}
+
+check_yaml() {
+    local file="$1" label="$1" n=0 line image indent key_indent=-1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        n=$((n + 1))
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^([[:space:]]*) ]] && indent=${#BASH_REMATCH[1]}
+        if [[ "$line" =~ ^[[:space:]]*(-[[:space:]]+)?image:[[:space:]]*[\"\']?([^\"\'[:space:]#][^\"\'#]*[^\"\'[:space:]#]|[^\"\'[:space:]#]) ]]; then
+            image="${BASH_REMATCH[2]}"
+            # A template names its image elsewhere, or falls back to a literal.
+            # shellcheck disable=SC2016
+            if [[ "$image" == *'${{'* || "$image" == *'{{'* ]]; then
+                if [[ "$line" =~ default[[:space:]]+[^[:space:]]+[[:space:]]+\"([^\"]+)\" ]]; then
+                    check "$label" "$n" "image: falls back to" "${BASH_REMATCH[1]}"
                 fi
+                continue
             fi
-        done <"$file"
-        continue
-    fi
-    declare -A args=() stages=()
-    n=0
+            check "$label" "$n" "image:" "$image"
+            continue
+        fi
+        # The BuildKit image of a setup-buildx step.
+        if [[ "$line" =~ ^[[:space:]]*(driver-opts:[[:space:]]*[|>]?[[:space:]]*)?image=([^[:space:]\"\',]+) ]]; then
+            check "$label" "$n" "BuildKit image=" "${BASH_REMATCH[2]}"
+            continue
+        fi
+        # An input whose name ends in image, and its default.
+        if [[ "$line" =~ ^[[:space:]]*[A-Za-z0-9_]*image:[[:space:]]*$ ]]; then
+            key_indent=$indent
+            continue
+        fi
+        if ((key_indent >= 0)); then
+            if [[ -n "${line//[[:space:]]/}" ]] && ((indent <= key_indent)); then
+                key_indent=-1
+            elif [[ "$line" =~ ^[[:space:]]*default:[[:space:]]*[\"\']?([^\"\'[:space:]#]+) ]]; then
+                check "$label" "$n" "the default image" "${BASH_REMATCH[1]}"
+            fi
+        fi
+    done <"$file"
+}
+
+check_rust() {
+    local file="$1" label="$1" n=0 line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        n=$((n + 1))
+        if [[ "$line" =~ const[[:space:]]+([A-Z0-9_]*IMAGE):[[:space:]]*\&(\'static[[:space:]]+)?str[[:space:]]*=[[:space:]]*\"([^\"]*)\" ]]; then
+            check "$label" "$n" "const ${BASH_REMATCH[1]} =" "${BASH_REMATCH[3]}"
+        fi
+    done <"$file"
+}
+
+check_dockerfile() {
+    local file="$1" label="$1" n=0 line keyword name value image i
+    local -A args=() stages=()
     while IFS= read -r line || [[ -n "$line" ]]; do
         n=$((n + 1))
         line="${line%$'\r'}"
@@ -78,11 +117,11 @@ for file in "${files[@]}"; do
         if [[ "$keyword" == ARG ]]; then
             name="${word[1]%%=*}"
             args[$name]=1
-            if [[ "${word[1]}" == *=* && ( "${name^^}" == *IMAGE* || "${name^^}" == *BASE* ) ]]; then
+            if [[ "${word[1]}" == *=* && ("${name^^}" == *IMAGE* || "${name^^}" == *BASE*) ]]; then
                 value="${word[1]#*=}"
                 value="${value//\"/}"
                 if ! qualified "$value"; then
-                    echo "::error file=$file,line=$n::ARG $name defaults to '$value', which is not a fully qualified image off docker.io"
+                    echo "::error file=$label,line=$n::ARG $name defaults to '$value', which is not pulled from ${OURS}"
                     refused=1
                 fi
             fi
@@ -93,23 +132,39 @@ for file in "${files[@]}"; do
             if [[ "${word[$((i + 1))]:-}" =~ ^[Aa][Ss]$ && -n "${word[$((i + 2))]:-}" ]]; then
                 stages[${word[$((i + 2))],,}]=1
             fi
-            if [[ "$image" == scratch || -n "${stages[${image,,}]:-}" ]]; then
-                continue
-            fi
+            [[ "$image" == scratch || -n "${stages[${image,,}]:-}" ]] && continue
             if [[ "$image" =~ ^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$ ]]; then
                 if [[ -z "${args[${BASH_REMATCH[1]}]:-}" ]]; then
-                    echo "::error file=$file,line=$n::FROM $image names an ARG this file does not declare"
+                    echo "::error file=$label,line=$n::FROM $image names an ARG this file does not declare"
                     refused=1
                 fi
                 continue
             fi
-            if ! qualified "$image"; then
-                echo "::error file=$file,line=$n::FROM $image is not a fully qualified image off docker.io; name its registry, e.g. public.ecr.aws/docker/library/$image"
-                refused=1
-            fi
+            check "$label" "$n" "FROM" "$image"
         fi
     done <"$file"
-    unset args stages
+}
+
+files=("$@")
+if [[ ${#files[@]} -eq 0 ]]; then
+    mapfile -t files < <(find . \( -path ./target -o -path ./worktrees -o -path ./.git -o -path '*/node_modules' \) -prune -o \
+        -type f \( -name 'Dockerfile*' -o -name 'Containerfile*' \) -print | sort)
+    for dir in .github/workflows cli/templates; do
+        [[ -d "$dir" ]] || continue
+        mapfile -t -O "${#files[@]}" files < <(find "$dir" -type f \( -name '*.yml' -o -name '*.yaml' \) -print | sort)
+    done
+    for dir in orchestrator cli; do
+        [[ -d "$dir" ]] || continue
+        mapfile -t -O "${#files[@]}" files < <(find "$dir" -path '*/target' -prune -o -type f -name '*.rs' -print | sort)
+    done
+fi
+
+for file in "${files[@]}"; do
+    case "$file" in
+        *.yml | *.yaml) check_yaml "$file" ;;
+        *.rs) check_rust "$file" ;;
+        *) check_dockerfile "$file" ;;
+    esac
 done
 
 exit "$refused"

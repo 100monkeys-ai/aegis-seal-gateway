@@ -44,9 +44,10 @@ jobs:
       - name: Clippy
         working-directory: aegis-seal-gateway
         run: cargo clippy --all-targets --locked -- -D warnings
-      # No image is built on a base pulled from Docker Hub
-      # (scripts/ci/base-images.sh, the same guard aegis-orchestrator runs).
-      - name: Base images off docker.io
+      # Every image is pulled from our registry, ghcr.io/100monkeys-ai, the
+      # mirror for a third-party one (scripts/ci/base-images.sh, the same
+      # guard aegis-orchestrator runs, which also reads BuildKit's image).
+      - name: Images from our registry
         working-directory: aegis-seal-gateway
         run: scripts/ci/base-images.sh
 
@@ -71,7 +72,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/postgres:16@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres

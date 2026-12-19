@@ -665,6 +665,16 @@ async fn a_cli_tool_registers_with_its_tenant_secret_named_by_path() {
         })
     );
 
+    // The operator listing shows the registration's credential as registered.
+    let listed = gw.listed("/v1/cli-tools", A, "wrangler-pages-deploy").await;
+    assert_eq!(
+        listed[0]["credential"],
+        json!({"TenantSecret": {
+            "path": "cloudflare/pages-deploy", "field": "token", "env": "CLOUDFLARE_API_TOKEN"
+        }}),
+        "the listing leaves out the tool's credential: {listed:?}"
+    );
+
     body["name"] = json!("climbs-out");
     body["credential"]["TenantSecret"]["path"] = json!("../tenant-b/cloudflare");
     let (status, _) = gw.call(Method::POST, "/v1/cli-tools", A, Some(body)).await;

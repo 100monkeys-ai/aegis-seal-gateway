@@ -40,8 +40,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          # ADR-167 D11.3 security_context contract on main (aegis-proto PR 39).
-          ref: c0bcf3e7efb3eae74f501cc6243bf985662d0755
+          # ToolSummary.tenant_secret (ADR-167 D11.2) and ResolvedSecurityPolicy (ADR-168 C7.1), on main (aegis-proto PR 45).
+          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
 
       - name: Install Rust toolchain
@@ -89,8 +89,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          # ADR-167 D11.3 security_context contract on main (aegis-proto PR 39).
-          ref: c0bcf3e7efb3eae74f501cc6243bf985662d0755
+          # ToolSummary.tenant_secret (ADR-167 D11.2) and ResolvedSecurityPolicy (ADR-168 C7.1), on main (aegis-proto PR 45).
+          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
 
       - name: Install Rust toolchain

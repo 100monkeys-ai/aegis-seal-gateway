@@ -138,6 +138,10 @@ pub struct EphemeralCliToolSummary {
     pub require_semantic_judge: bool,
     #[serde(default)]
     pub egress_hosts: Vec<String>,
+    /// The secret the tool runs with, as registered: where it is, never its
+    /// value. The orchestrator reads it to seal the secret for each call.
+    #[serde(default)]
+    pub credential: Option<CliToolCredential>,
 }
 
 #[cfg(test)]

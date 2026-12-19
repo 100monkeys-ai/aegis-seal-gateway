@@ -3,6 +3,7 @@
 //! as `<server>.<tool>`, listed and called with the acting user's own
 //! credential, which the orchestrator resolves and hands over on the call.
 
+use super::SensitiveString;
 use crate::infrastructure::errors::GatewayError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +54,24 @@ impl RemoteMcpServer {
 
     pub fn tool_name(&self, tool: &str) -> String {
         format!("{}.{tool}", self.name)
+    }
+}
+
+/// One HTTP header the orchestrator substituted for this call (AEGIS ADR-158
+/// R15). `value` is a secret. The gateway sends it on that call and drops it
+/// with the call; nothing here stores it, and `Debug` does not print it.
+#[derive(Clone)]
+pub struct CredentialHeader {
+    pub name: String,
+    pub value: SensitiveString,
+}
+
+impl std::fmt::Debug for CredentialHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialHeader")
+            .field("name", &self.name)
+            .field("value", &self.value)
+            .finish()
     }
 }
 

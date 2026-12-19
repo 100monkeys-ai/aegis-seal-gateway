@@ -20,6 +20,19 @@ fn main() {
         panic!("seal_gateway.proto not found in proto-vendor/aegis or ../aegis-proto/proto");
     };
 
+    let proto_text = std::fs::read_to_string(&proto_file).expect("read seal_gateway.proto");
+    if !proto_text.contains("string server_url = 8;")
+        || !proto_text.contains("repeated Header credential_headers = 9;")
+        || !proto_text.contains("string server_url = 3;")
+        || !proto_text.contains("repeated Header credential_headers = 4;")
+    {
+        panic!(
+            "seal_gateway.proto at {} does not carry the ADR-158 server_url contract; \
+             check out aegis-proto 4454b58b0c7f82ddc3b4c374f6f3654c7c788545 or later",
+            proto_file.display()
+        );
+    }
+
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(false)

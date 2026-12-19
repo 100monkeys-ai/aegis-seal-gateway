@@ -22,9 +22,18 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::domain::SensitiveString;
+use crate::domain::{CredentialHeader, SensitiveString};
 
+/// The version this gateway sends on `initialize` (AEGIS ADR-137 R3).
 pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Answered `protocolVersion` values this gateway accepts, then sends back on
+/// that call's later messages (AEGIS ADR-137 R3). Any other answer is refused.
+pub const ACCEPTED_MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+
+pub fn protocol_version_accepted(version: &str) -> bool {
+    ACCEPTED_MCP_PROTOCOL_VERSIONS.contains(&version)
+}
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// How much of a 5xx answer's JSON error body is kept for the log.
 const MAX_ERROR_BODY: usize = 8 * 1024;
@@ -92,10 +101,24 @@ pub struct McpHttpClient {
 
 impl McpHttpClient {
     pub fn new(policy: AddressPolicy) -> anyhow::Result<Self> {
+        Self::build(policy, true)
+    }
+
+    /// A client for one handed URL (AEGIS ADR-137 R5, ADR-158 R15). Idle
+    /// connections are not pooled, so dropping the client keeps nothing
+    /// keyed by that URL.
+    pub fn for_one_call(policy: AddressPolicy) -> anyhow::Result<Self> {
+        Self::build(policy, false)
+    }
+
+    fn build(policy: AddressPolicy, pool_idle: bool) -> anyhow::Result<Self> {
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(30));
+        if !pool_idle {
+            builder = builder.pool_max_idle_per_host(0);
+        }
         if policy == AddressPolicy::PublicOnly {
             builder = builder.dns_resolver(Arc::new(PublicOnlyResolver));
         }
@@ -107,53 +130,35 @@ impl McpHttpClient {
 
     /// Check a server's URL against the address rule before any dial.
     pub fn check_url(&self, url: &url::Url) -> Result<(), McpTransportError> {
-        let port = url
-            .port_or_known_default()
-            .ok_or_else(|| McpTransportError::AddressRefused("no port".to_string()))?;
-        let host = url
-            .host()
-            .ok_or_else(|| McpTransportError::AddressRefused("no host".to_string()))?;
         match self.policy {
-            AddressPolicy::PublicOnly => {
-                if port != 443 && port != 80 {
-                    return Err(McpTransportError::AddressRefused(format!(
-                        "port {port} is not 443 or 80"
-                    )));
-                }
-                let literal = match host {
-                    url::Host::Ipv4(ip) => Some(IpAddr::V4(ip)),
-                    url::Host::Ipv6(ip) => Some(IpAddr::V6(ip)),
-                    url::Host::Domain(_) => None,
-                };
-                if let Some(ip) = literal {
-                    if !is_public(ip) {
-                        return Err(McpTransportError::AddressRefused(
-                            "a private address".to_string(),
-                        ));
-                    }
-                }
-                Ok(())
-            }
+            AddressPolicy::PublicOnly => public_address_allowed(url),
             #[cfg(test)]
-            AddressPolicy::LoopbackForTests => match host {
-                url::Host::Ipv4(ip) if ip.is_loopback() => Ok(()),
-                url::Host::Ipv6(ip) if ip.is_loopback() => Ok(()),
-                _ => Err(McpTransportError::AddressRefused(
-                    "the tests dial loopback only".to_string(),
-                )),
-            },
+            AddressPolicy::LoopbackForTests => {
+                let host = url
+                    .host()
+                    .ok_or_else(|| McpTransportError::AddressRefused("no host".to_string()))?;
+                match host {
+                    url::Host::Ipv4(ip) if ip.is_loopback() => Ok(()),
+                    url::Host::Ipv6(ip) if ip.is_loopback() => Ok(()),
+                    _ => Err(McpTransportError::AddressRefused(
+                        "the tests dial loopback only".to_string(),
+                    )),
+                }
+            }
         }
     }
 
     /// POST one JSON-RPC message. `protocol_version`, the version the
     /// server answered on `initialize`, is sent as `MCP-Protocol-Version` on
-    /// every message after it.
+    /// every message after it. `headers` are the credential headers handed
+    /// on this call; they are not logged.
     pub async fn send(
         &self,
         url: &url::Url,
         session_id: Option<&str>,
         protocol_version: Option<&str>,
         credential: &SensitiveString,
+        headers: &[CredentialHeader],
         message: &Value,
     ) -> Result<McpReply, McpTransportError> {
         self.check_url(url)?;
@@ -164,9 +169,17 @@ impl McpHttpClient {
                 reqwest::header::ACCEPT,
                 "application/json, text/event-stream",
             )
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .bearer_auth(credential.expose())
-            .body(message.to_string());
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        let authorization_handed = headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("authorization"));
+        if !credential.expose().is_empty() && !authorization_handed {
+            request = request.bearer_auth(credential.expose());
+        }
+        for header in headers {
+            request = request.header(header.name.as_str(), header.value.expose());
+        }
+        let mut request = request.body(message.to_string());
         if let Some(version) = protocol_version {
             request = request.header("MCP-Protocol-Version", version);
         }
@@ -377,6 +390,36 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
             Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
         })
     }
+}
+
+/// ADR-132 D5 for a URL: public addresses only, ports 443 and 80 only.
+/// A domain name is not resolved here; [`PublicOnlyResolver`] does that at
+/// connect time and drops any private answer.
+pub fn public_address_allowed(url: &url::Url) -> Result<(), McpTransportError> {
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| McpTransportError::AddressRefused("no port".to_string()))?;
+    let host = url
+        .host()
+        .ok_or_else(|| McpTransportError::AddressRefused("no host".to_string()))?;
+    if port != 443 && port != 80 {
+        return Err(McpTransportError::AddressRefused(format!(
+            "port {port} is not 443 or 80"
+        )));
+    }
+    let literal = match host {
+        url::Host::Ipv4(ip) => Some(IpAddr::V4(ip)),
+        url::Host::Ipv6(ip) => Some(IpAddr::V6(ip)),
+        url::Host::Domain(_) => None,
+    };
+    if let Some(ip) = literal {
+        if !is_public(ip) {
+            return Err(McpTransportError::AddressRefused(
+                "a private address".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `ip` is a public unicast address.

@@ -34,6 +34,22 @@ Standalone SEAL tooling gateway.
 - `POST /v1/invoke`
 - `GET /` (optional built-in web UI)
 
+## A person's own remote MCP server
+
+`InvokeTool` and `ListTools` accept `server_url` and `credential_headers` for a
+server this gateway does not register. A non-empty `server_url` whose name is
+already registered is refused and nothing is dialled. Otherwise the address
+must be https on port 443 and a public address, resolved through the
+public-only resolver, with no redirect. The gateway sends the headers handed
+on that call, speaks MCP `initialize` then the request, and drops the client
+when the call returns. It does not read Postgres or OpenBao for the dial, and
+it does not keep the URL, the headers, or a session. Audit and metrics carry
+`<server>.<tool>` and never the URL or the headers. A `ListTools` of exactly
+one such server answers a failure as that refusal, rather than an empty list.
+
+The gateway sends protocol version `2025-11-25` and accepts an answer of
+`2025-11-25`, `2025-06-18`, or `2025-03-26`.
+
 ## Configuration
 
 The gateway uses a Kubernetes-style YAML manifest:

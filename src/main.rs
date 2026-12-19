@@ -103,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     tracing::info!("aegis-seal-gateway listening on {}", config.bind_addr);
 
-    let grpc_addr: std::net::SocketAddr = config.grpc_bind_addr.parse()?;
+    let grpc_listener = tokio::net::TcpListener::bind(&config.grpc_bind_addr).await?;
     let grpc_service = GatewayGrpcService::new(state);
     let grpc_server = grpc_server_builder(config.grpc_tls.as_ref())?;
     tracing::info!(
@@ -112,17 +112,69 @@ async fn main() -> anyhow::Result<()> {
         config.grpc_bind_addr
     );
 
+    serve_until(
+        listener,
+        app,
+        grpc_listener,
+        grpc_server,
+        grpc_service,
+        shutdown_signal()?,
+    )
+    .await?;
+    tracing::info!("aegis-seal-gateway stopped");
+
+    Ok(())
+}
+
+/// Resolves on the first SIGTERM or SIGINT. The handlers are installed when
+/// this is called, not when the future is first polled, so a signal that
+/// arrives in between is not lost.
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => tracing::info!("SIGTERM received; shutting down"),
+            _ = interrupt.recv() => tracing::info!("SIGINT received; shutting down"),
+        }
+    })
+}
+
+/// Serve the HTTP router on `listener` and the gRPC services on
+/// `grpc_listener` until `shutdown` resolves; then both stop accepting,
+/// finish the requests in flight, and this returns.
+async fn serve_until(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    grpc_listener: tokio::net::TcpListener,
+    grpc_server: tonic::transport::Server,
+    grpc_service: GatewayGrpcService,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown.await;
+        let _ = stop.send(true);
+    });
+    let stopping = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
+        // An Err means the sender is gone without a send: the shutdown future
+        // was dropped, which no caller does; stop rather than serve forever.
+        let _ = stopped.wait_for(|stop| *stop).await;
+    };
     let (http_result, grpc_result) = tokio::join!(
-        axum::serve(listener, app),
+        axum::serve(listener, app).with_graceful_shutdown(stopping(stopped.clone())),
         grpc_server
             .layer(GrpcMetricsLayer)
             .add_service(ToolWorkflowServiceServer::new(grpc_service.clone()))
             .add_service(GatewayInvocationServiceServer::new(grpc_service))
-            .serve(grpc_addr),
+            .serve_with_incoming_shutdown(
+                tonic::transport::server::TcpIncoming::from(grpc_listener),
+                stopping(stopped),
+            ),
     );
     http_result?;
     grpc_result?;
-
     Ok(())
 }
 
@@ -1325,5 +1377,67 @@ mod own_server {
         assert!(!audit.contains("bearer-secret-marker"), "{audit}");
         assert!(!audit.contains("https://"), "{audit}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod graceful_shutdown_tests {
+    //! A stop sends SIGTERM to the gateway, PID 1 of its container. A PID 1
+    //! with no handler ignores it, so every stop waited out podman's stop
+    //! timeout and ended in SIGKILL. The gateway now ends both servers on
+    //! SIGTERM and exits.
+
+    use super::*;
+    use crate::infrastructure::test_tokens::gateway_config_trusting_test_keys;
+
+    #[tokio::test]
+    async fn sigterm_ends_both_servers_and_the_serve_returns() {
+        let dir = std::env::temp_dir().join(format!("gw-term-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let url = format!("sqlite://{}", dir.join("gateway.db").display());
+        let config = gateway_config_trusting_test_keys(&url);
+        let (state, _jti) = build_state(config.clone()).await.expect("build state");
+        let app = build_http_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind http");
+        let http_port = listener.local_addr().expect("addr").port();
+        let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind grpc");
+        let grpc_server = grpc_server_builder(None).expect("grpc server");
+
+        // The handlers are in place before any signal is sent: a SIGTERM
+        // now is the gateway's, not the default that ends the test binary.
+        let shutdown = shutdown_signal().expect("install the signal handlers");
+        let serving = tokio::spawn(serve_until(
+            listener,
+            app,
+            grpc_listener,
+            grpc_server,
+            GatewayGrpcService::new(state),
+            shutdown,
+        ));
+
+        let health = format!("http://127.0.0.1:{http_port}/health");
+        let up = reqwest::get(&health).await.expect("health while serving");
+        assert_eq!(up.status(), reqwest::StatusCode::OK);
+
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .expect("kill");
+        assert!(sent.success(), "kill -TERM on the test process");
+
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), serving).await;
+        let _ = std::fs::remove_dir_all(dir);
+        let result = ended.expect("the serve returns within 5 s of SIGTERM");
+        result
+            .expect("the serve task")
+            .expect("the serve ends without error");
+        assert!(
+            reqwest::get(&health).await.is_err(),
+            "the HTTP listener is closed once the serve has returned"
+        );
     }
 }

@@ -1441,3 +1441,162 @@ mod graceful_shutdown_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod session_responses_tests {
+    //! The operator plane never hands out a session's security token, on the
+    //! list or by id, and an operator bound to a tenant reaches by id only the
+    //! sessions its list would show: its own and the system's. Another
+    //! tenant's session answers 404, as an id that does not exist would.
+
+    use super::*;
+    use crate::domain::SealSessionStatus;
+    use crate::infrastructure::test_tokens::{
+        gateway_config_trusting_test_keys, operator_authorization_for_tenant,
+    };
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    /// Every session's token starts with this, so a body that carries any
+    /// session's token contains it.
+    const TOKEN_MARK: &str = "never-served-session-token";
+
+    async fn app_with(sessions: &[(&str, Option<&str>)]) -> (Router, AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("gw-sessions-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let url = format!("sqlite://{}", dir.join("gateway.db").display());
+        let (state, _jti) = build_state(gateway_config_trusting_test_keys(&url))
+            .await
+            .expect("build state");
+        for (execution_id, tenant) in sessions {
+            state
+                .seal_sessions
+                .save(SealSessionRecord {
+                    execution_id: execution_id.to_string(),
+                    agent_id: "agent".to_string(),
+                    security_context: "ctx".to_string(),
+                    public_key_b64: "AAAA".to_string(),
+                    security_token: format!("{TOKEN_MARK}-{execution_id}"),
+                    session_status: SealSessionStatus::Active,
+                    expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                    allowed_tool_patterns: vec!["*".to_string()],
+                    tenant_id: tenant.map(str::to_string),
+                })
+                .await
+                .expect("save session");
+        }
+        (build_http_router(state.clone()), state, dir)
+    }
+
+    async fn call(
+        app: &Router,
+        method: Method,
+        path: &str,
+        tenant: Option<&str>,
+    ) -> (StatusCode, String) {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", operator_authorization_for_tenant(tenant))
+            .body(Body::empty())
+            .expect("request");
+        let response = app.clone().oneshot(request).await.expect("oneshot");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn the_session_list_never_carries_a_security_token() {
+        let (app, _state, dir) =
+            app_with(&[("exec-a", Some("tenant-a")), ("exec-sys", None)]).await;
+        for tenant in [Some("tenant-a"), None] {
+            let (status, body) = call(&app, Method::GET, "/v1/seal/sessions", tenant).await;
+            assert_eq!(status, StatusCode::OK, "list as {tenant:?}: {body}");
+            assert!(
+                body.contains("exec-a"),
+                "list as {tenant:?} lists the session: {body}"
+            );
+            assert!(
+                !body.contains(TOKEN_MARK),
+                "list as {tenant:?} served a session's security token"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_session_read_by_id_never_carries_its_security_token() {
+        let (app, _state, dir) = app_with(&[("exec-a", Some("tenant-a"))]).await;
+        let (status, body) = call(
+            &app,
+            Method::GET,
+            "/v1/seal/sessions/exec-a",
+            Some("tenant-a"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "owner reads its session: {body}");
+        assert!(body.contains("exec-a"), "the session is served: {body}");
+        assert!(
+            !body.contains(TOKEN_MARK),
+            "read by id served the security token"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn another_tenants_session_is_not_found_by_id() {
+        let (app, state, dir) = app_with(&[("exec-a", Some("tenant-a"))]).await;
+
+        let (status, body) = call(
+            &app,
+            Method::GET,
+            "/v1/seal/sessions/exec-a",
+            Some("tenant-b"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "another tenant reads it by id: {body}"
+        );
+        assert!(!body.contains(TOKEN_MARK), "the refusal carries no token");
+
+        let (status, body) = call(
+            &app,
+            Method::DELETE,
+            "/v1/seal/sessions/exec-a",
+            Some("tenant-b"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "another tenant revokes it by id: {body}"
+        );
+        let session = state
+            .seal_sessions
+            .find_by_execution_id("exec-a")
+            .await
+            .expect("find")
+            .expect("the session is still there");
+        assert_eq!(
+            session.session_status,
+            SealSessionStatus::Active,
+            "another tenant's revoke left the session active"
+        );
+
+        let (status, _) = call(
+            &app,
+            Method::DELETE,
+            "/v1/seal/sessions/exec-a",
+            Some("tenant-a"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the owner revokes it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

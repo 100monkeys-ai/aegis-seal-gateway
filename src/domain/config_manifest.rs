@@ -123,27 +123,19 @@ pub struct GatewayAuthConfig {
     /// Required: the gateway refuses to start without it.
     #[serde(default)]
     pub operator_jwt_audience: String,
-    #[serde(default)]
-    pub seal_jwt_public_key_pem: String,
-    /// The one issuer whose SEAL security tokens are trusted, compared as an
-    /// exact string. Required: the gateway refuses to start without it.
-    #[serde(default)]
-    pub seal_jwt_issuer: String,
     /// The audience a SEAL security token must name, compared as an exact
     /// string. Required: the gateway refuses to start without it.
     #[serde(default)]
     pub seal_jwt_audience: String,
-    /// The JWKS a SEAL security token carrying a `kid` is verified against:
-    /// the orchestrator's published signing keys. With it, a token with a
-    /// `kid` is checked against the JWKS key of that `kid` and
-    /// [`Self::seal_jwt_jwks_issuer`]; a token without one against
-    /// [`Self::seal_jwt_public_key_pem`] and [`Self::seal_jwt_issuer`], for
-    /// the one roll in which the orchestrator moves to its JWKS. Blank: none.
+    /// The orchestrator's published SEAL signing keys. A SEAL security token
+    /// is verified against the key its `kid` names here, and a token without
+    /// a `kid` is refused. Required: the gateway refuses to start without it.
     #[serde(default)]
     pub seal_jwt_jwks_uri: String,
     /// The issuer a SEAL security token verified against
     /// [`Self::seal_jwt_jwks_uri`] must name, compared as an exact string:
-    /// the orchestrator's origin. Set exactly when the JWKS is.
+    /// the orchestrator's origin. Required: the gateway refuses to start
+    /// without it.
     #[serde(default)]
     pub seal_jwt_jwks_issuer: String,
     /// Deployment-defined JWT claim name carrying the operator role (ADR-088 S6).
@@ -248,8 +240,6 @@ impl Default for GatewayAuthConfig {
             jwks_cache_ttl_secs: default_jwks_cache_ttl_secs(),
             operator_jwt_issuer: String::new(),
             operator_jwt_audience: String::new(),
-            seal_jwt_public_key_pem: String::new(),
-            seal_jwt_issuer: String::new(),
             seal_jwt_audience: String::new(),
             seal_jwt_jwks_uri: String::new(),
             seal_jwt_jwks_issuer: String::new(),
@@ -324,8 +314,6 @@ impl SealGatewayConfigManifest {
         resolve_env_string(&mut self.spec.auth.operator_jwks_uri);
         resolve_env_string(&mut self.spec.auth.operator_jwt_issuer);
         resolve_env_string(&mut self.spec.auth.operator_jwt_audience);
-        resolve_env_string(&mut self.spec.auth.seal_jwt_public_key_pem);
-        resolve_env_string(&mut self.spec.auth.seal_jwt_issuer);
         resolve_env_string(&mut self.spec.auth.seal_jwt_audience);
         resolve_env_string(&mut self.spec.auth.seal_jwt_jwks_uri);
         resolve_env_string(&mut self.spec.auth.seal_jwt_jwks_issuer);
@@ -438,14 +426,6 @@ impl SealGatewayConfigManifest {
         if let Ok(value) = std::env::var("SEAL_GATEWAY_OPERATOR_JWT_AUDIENCE") {
             if !value.trim().is_empty() {
                 self.spec.auth.operator_jwt_audience = value;
-            }
-        }
-        if let Ok(value) = std::env::var("SEAL_GATEWAY_SEAL_JWT_PUBLIC_KEY_PEM") {
-            self.spec.auth.seal_jwt_public_key_pem = value;
-        }
-        if let Ok(value) = std::env::var("SEAL_GATEWAY_SEAL_JWT_ISSUER") {
-            if !value.trim().is_empty() {
-                self.spec.auth.seal_jwt_issuer = value;
             }
         }
         if let Ok(value) = std::env::var("SEAL_GATEWAY_SEAL_JWT_AUDIENCE") {
@@ -573,9 +553,14 @@ impl SealGatewayConfigManifest {
                 &auth.operator_jwt_audience,
             ),
             (
-                "seal_jwt_issuer",
-                "SEAL_GATEWAY_SEAL_JWT_ISSUER",
-                &auth.seal_jwt_issuer,
+                "seal_jwt_jwks_uri",
+                "SEAL_GATEWAY_SEAL_JWT_JWKS_URI",
+                &auth.seal_jwt_jwks_uri,
+            ),
+            (
+                "seal_jwt_jwks_issuer",
+                "SEAL_GATEWAY_SEAL_JWT_JWKS_ISSUER",
+                &auth.seal_jwt_jwks_issuer,
             ),
             (
                 "seal_jwt_audience",
@@ -588,18 +573,6 @@ impl SealGatewayConfigManifest {
                     "spec.auth.{key} (or {env}) is required: the gateway accepts a token only when its claim matches this value exactly"
                 );
             }
-        }
-        match (
-            auth.seal_jwt_jwks_uri.trim().is_empty(),
-            auth.seal_jwt_jwks_issuer.trim().is_empty(),
-        ) {
-            (false, true) => anyhow::bail!(
-                "spec.auth.seal_jwt_jwks_uri is set without spec.auth.seal_jwt_jwks_issuer (or SEAL_GATEWAY_SEAL_JWT_JWKS_ISSUER): a token verified against the JWKS would have no issuer to name"
-            ),
-            (true, false) => anyhow::bail!(
-                "spec.auth.seal_jwt_jwks_issuer is set without spec.auth.seal_jwt_jwks_uri (or SEAL_GATEWAY_SEAL_JWT_JWKS_URI): there is no JWKS to verify its tokens against"
-            ),
-            _ => {}
         }
         Ok(())
     }
@@ -726,8 +699,8 @@ spec:
     operator_jwks_uri: "https://auth.example.com/realms/aegis/protocol/openid-connect/certs"
     operator_jwt_issuer: issuer
     operator_jwt_audience: audience
-    seal_jwt_public_key_pem: ""
-    seal_jwt_issuer: seal-issuer
+    seal_jwt_jwks_uri: "https://aegis.example.com/v1/seal/jwks"
+    seal_jwt_jwks_issuer: "https://aegis.example.com"
     seal_jwt_audience: seal-audience
   credentials:
     openbao_kv_mount: secret
@@ -764,10 +737,14 @@ spec:
         );
     }
 
-    const TOKEN_CLAIM_KEYS: [&str; 4] = [
+    /// JWKS step 3: a SEAL security token is verified against the
+    /// orchestrator's JWKS alone, so its URI and the issuer its tokens name
+    /// are required, beside each path's audience and the operator issuer.
+    const TOKEN_CLAIM_KEYS: [&str; 5] = [
         "operator_jwt_issuer",
         "operator_jwt_audience",
-        "seal_jwt_issuer",
+        "seal_jwt_jwks_uri",
+        "seal_jwt_jwks_issuer",
         "seal_jwt_audience",
     ];
 
@@ -855,38 +832,7 @@ spec:
     #[test]
     fn refuses_to_start_with_a_blank_trusted_issuer() {
         let mut manifest = manifest_without("none");
-        manifest.spec.auth.seal_jwt_issuer = "   ".to_string();
+        manifest.spec.auth.seal_jwt_jwks_issuer = "   ".to_string();
         assert!(manifest.validate().is_err());
-    }
-
-    /// The SEAL JWKS and the issuer its tokens name come together: a JWKS
-    /// with no issuer would have nothing to compare `iss` against, an
-    /// issuer with no JWKS no key to verify against.
-    #[test]
-    fn the_seal_jwks_and_its_issuer_are_set_together() {
-        let mut manifest = manifest_without("none");
-        assert!(
-            manifest.validate().is_ok(),
-            "neither set is the pinned PEM alone"
-        );
-        manifest.spec.auth.seal_jwt_jwks_uri =
-            "https://aegis.example.test/.well-known/jwks.json".to_string();
-        let refusal = manifest
-            .validate()
-            .expect_err("a SEAL JWKS with no issuer started");
-        assert!(
-            refusal.to_string().contains("seal_jwt_jwks_issuer"),
-            "{refusal}"
-        );
-        manifest.spec.auth.seal_jwt_jwks_issuer = "https://aegis.example.test".to_string();
-        assert!(manifest.validate().is_ok(), "the JWKS with its issuer");
-        manifest.spec.auth.seal_jwt_jwks_uri = "  ".to_string();
-        let refusal = manifest
-            .validate()
-            .expect_err("a SEAL JWKS issuer with no JWKS started");
-        assert!(
-            refusal.to_string().contains("seal_jwt_jwks_uri"),
-            "{refusal}"
-        );
     }
 }

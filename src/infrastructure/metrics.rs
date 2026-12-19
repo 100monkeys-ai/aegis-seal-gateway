@@ -300,6 +300,17 @@ mod session_purge_tests {
     /// **Every run logs at INFO how many it deleted, none included**, so a
     /// gateway whose purge found nothing (another got there first) still
     /// shows that it ran.
+    ///
+    /// The log is captured from a subscriber this test sets for its own
+    /// thread, while other tests run purges on threads with none (the purge
+    /// task's own test does). Whichever thread reaches the purge's log line
+    /// first fixes, once per process, whether that line is ever logged, and
+    /// a thread with no subscriber fixes "never": this test then captured
+    /// nothing, whenever another test's purge got there first. Here a thread
+    /// with no subscriber always gets there first, and the test keeps a
+    /// second dispatcher registered: with more than one, tracing-core asks
+    /// every registered dispatcher, this test's included, not the default of
+    /// whichever thread happens to arrive first.
     #[tokio::test]
     async fn every_purge_logs_its_count_at_info_even_when_it_is_zero() {
         let (store, dir) = store_with(&[("old", chrono::Duration::hours(3))]).await;
@@ -311,6 +322,23 @@ mod session_purge_tests {
             .with_writer(move || writer.clone())
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+        std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime")
+                .block_on(async {
+                    let (elsewhere, dir) = store_with(&[]).await;
+                    let purged = run_session_purge(elsewhere.as_ref(), chrono::Utc::now()).await;
+                    let _ = std::fs::remove_dir_all(&dir);
+                    purged
+                })
+        })
+        .join()
+        .expect("the purge on a thread with no subscriber")
+        .expect("that purge");
 
         let first = run_session_purge(store.as_ref(), chrono::Utc::now())
             .await

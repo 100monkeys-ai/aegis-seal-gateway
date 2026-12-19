@@ -447,7 +447,7 @@ async fn an_internal_invocation_does_not_reach_a_tenants_workflow() {
                 verified_tenant: None,
                 identity_kind: crate::infrastructure::auth::IdentityKind::ServiceAccount,
             },
-            None,
+            Default::default(),
         )
         .await;
     assert!(
@@ -696,4 +696,56 @@ async fn the_credential_key_is_published_and_opens_what_is_sealed_to_it() {
             .as_str(),
         "value"
     );
+}
+
+/// A CLI tool declares the hosts it reaches, and a security context says
+/// whether its calls' tools may reach the network; both are kept and read
+/// back, and a context says `none` unless told otherwise (ADR-167 D11.3).
+#[tokio::test]
+async fn a_tool_declares_its_egress_hosts_and_a_context_its_cli_egress() {
+    let gw = Gateway::new().await;
+    let mut body = cli_tool_body("wrangler-pages-deploy", "example/wrangler@sha256:00");
+    body["egress_hosts"] = json!(["api.cloudflare.com"]);
+    gw.ok(Method::POST, "/v1/cli-tools", A, Some(body.clone()))
+        .await;
+    let listed = gw.listed("/v1/cli-tools", A, "wrangler-pages-deploy").await;
+    assert_eq!(listed[0]["egress_hosts"], json!(["api.cloudflare.com"]));
+
+    let mut deployer = context_body("deployer", "deploys sites");
+    deployer["cli_egress"] = json!({"mode": "open"});
+    gw.ok(Method::POST, "/v1/security-contexts", A, Some(deployer))
+        .await;
+    gw.ok(
+        Method::POST,
+        "/v1/security-contexts",
+        A,
+        Some(context_body("plain", "no egress")),
+    )
+    .await;
+    let read = gw
+        .ok(Method::GET, "/v1/security-contexts/deployer", A, None)
+        .await;
+    assert_eq!(read["cli_egress"], json!({"mode": "open"}), "{read}");
+    let read = gw
+        .ok(Method::GET, "/v1/security-contexts/plain", A, None)
+        .await;
+    assert_eq!(read["cli_egress"], json!({"mode": "none"}), "{read}");
+
+    for host in [
+        "https://api.cloudflare.com",
+        "api.cloudflare.com:443",
+        "",
+        "a b",
+    ] {
+        body["name"] = json!("not-a-host");
+        body["egress_hosts"] = json!([host]);
+        let (status, _) = gw
+            .call(Method::POST, "/v1/cli-tools", A, Some(body.clone()))
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{host:?} was taken as a host"
+        );
+    }
 }

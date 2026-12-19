@@ -3,6 +3,7 @@ use crate::domain::{Capability, SecurityContext};
 pub fn default_security_contexts() -> Vec<SecurityContext> {
     vec![
         SecurityContext {
+            cli_egress: Default::default(),
             name: "aegis-system-default".to_string(),
             capabilities: vec![Capability {
                 tool_pattern: "*".to_string(),
@@ -18,6 +19,7 @@ pub fn default_security_contexts() -> Vec<SecurityContext> {
             tenant_id: None,
         },
         SecurityContext {
+            cli_egress: Default::default(),
             name: "internal".to_string(),
             capabilities: vec![
                 Capability {
@@ -45,6 +47,7 @@ pub fn default_security_contexts() -> Vec<SecurityContext> {
             tenant_id: None,
         },
         SecurityContext {
+            cli_egress: Default::default(),
             name: "zaru-free".to_string(),
             capabilities: vec![
                 Capability {

@@ -26,10 +26,11 @@ fn main() {
         || !proto_text.contains("string server_url = 3;")
         || !proto_text.contains("repeated Header credential_headers = 4;")
         || !proto_text.contains("SealedCredential sealed_credential = 8;")
+        || !proto_text.contains("string security_context = 9;")
     {
         panic!(
-            "seal_gateway.proto at {} does not carry the ADR-158 server_url and ADR-167 sealed_credential \
-             contracts; check out aegis-proto c40f554df340ea70fb43816860314ffdd7ae47e9 or later",
+            "seal_gateway.proto at {} does not carry the ADR-158 server_url and ADR-167 sealed_credential and \
+             security_context contracts; check out aegis-proto c0bcf3e7efb3eae74f501cc6243bf985662d0755 or later",
             proto_file.display()
         );
     }

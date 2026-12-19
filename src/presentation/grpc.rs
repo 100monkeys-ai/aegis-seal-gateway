@@ -5,7 +5,9 @@ use tonic::{Request, Response, Status};
 use crate::application::ApiExplorerRequest;
 use crate::domain::{StepErrorPolicy, ToolWorkflow, WorkflowStep};
 use crate::infrastructure::auth::{verify_operator_token, IdentityKind};
-use crate::infrastructure::errors::{GatewayError, RefusalCode, REFUSAL_CODE_METADATA};
+use crate::infrastructure::errors::{
+    GatewayError, RefusalCode, REFUSAL_CODE_METADATA, RETRY_AFTER_METADATA,
+};
 use crate::presentation::state::AppState;
 
 pub mod proto {
@@ -694,8 +696,17 @@ fn invalid(err: crate::infrastructure::errors::GatewayError) -> Status {
 }
 
 fn internal(err: crate::infrastructure::errors::GatewayError) -> Status {
-    if let GatewayError::Refused { code, message } = &err {
-        return refusal_status(*code, message);
+    if let GatewayError::Refused {
+        code,
+        message,
+        retry_after,
+    } = &err
+    {
+        let mut status = refusal_status(*code, message);
+        if let Some(Ok(value)) = retry_after.map(|seconds| seconds.to_string().parse()) {
+            status.metadata_mut().insert(RETRY_AFTER_METADATA, value);
+        }
+        return status;
     }
     if err.is_pool_timeout() {
         tracing::error!(
@@ -985,6 +996,35 @@ mod invocation_tests {
         );
         assert!(body["acting"]["workflow_id"].is_null());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rate_limit_carries_its_servers_wait_in_the_metadata() {
+        let status = internal(
+            GatewayError::refused(
+                RefusalCode::RateLimitExceeded,
+                "The 'hugging-face' server is limiting requests, retry after 30s.",
+            )
+            .retrying_after(Some(30)),
+        );
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        let read = |key: &str| {
+            status
+                .metadata()
+                .get(key)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        assert_eq!(
+            read(REFUSAL_CODE_METADATA).as_deref(),
+            Some("RATE_LIMIT_EXCEEDED")
+        );
+        assert_eq!(read(RETRY_AFTER_METADATA).as_deref(), Some("30"));
+        let unsaid = internal(GatewayError::refused(
+            RefusalCode::RateLimitExceeded,
+            "The 'x' server is limiting requests.",
+        ));
+        assert!(unsaid.metadata().get(RETRY_AFTER_METADATA).is_none());
     }
 
     #[tokio::test]

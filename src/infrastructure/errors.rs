@@ -159,7 +159,14 @@ pub enum GatewayError {
     /// shape: `code` is the R5 code, `message` the caller-facing text (R3),
     /// which never holds a credential.
     #[error("refused ({}): {message}", code.as_str())]
-    Refused { code: RefusalCode, message: String },
+    Refused {
+        code: RefusalCode,
+        message: String,
+        /// The seconds the remote server asked the caller to wait before
+        /// asking again, on a `RATE_LIMIT_EXCEEDED` whose server said
+        /// (AEGIS ADR-137 R6); relayed in [`RETRY_AFTER_METADATA`].
+        retry_after: Option<u64>,
+    },
 }
 
 /// The ADR-035 R5 codes a gateway refusal carries to the orchestrator in the
@@ -185,6 +192,10 @@ pub enum RefusalCode {
 
 /// The gRPC metadata key holding a refusal's [`RefusalCode`].
 pub const REFUSAL_CODE_METADATA: &str = "seal-refusal-code";
+
+/// The gRPC metadata key holding the seconds a rate-limited remote server
+/// asked the caller to wait, on a refusal whose server said.
+pub const RETRY_AFTER_METADATA: &str = "seal-retry-after";
 
 impl RefusalCode {
     pub fn as_str(&self) -> &'static str {
@@ -222,6 +233,20 @@ impl GatewayError {
         Self::Refused {
             code,
             message: message.into(),
+            retry_after: None,
+        }
+    }
+
+    /// This refusal, carrying the seconds its server asked the caller to
+    /// wait; any other error unchanged.
+    pub fn retrying_after(self, seconds: Option<u64>) -> Self {
+        match self {
+            Self::Refused { code, message, .. } => Self::Refused {
+                code,
+                message,
+                retry_after: seconds,
+            },
+            other => other,
         }
     }
 }

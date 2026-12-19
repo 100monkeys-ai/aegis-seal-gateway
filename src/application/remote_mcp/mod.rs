@@ -572,7 +572,8 @@ fn answer(
         return Err(GatewayError::refused(
             RefusalCode::RateLimitExceeded,
             format!("The '{}' server is limiting requests{retry}.", server.name),
-        ));
+        )
+        .retrying_after(reply.retry_after));
     }
     if status >= 500 {
         match reply.error_body.as_deref() {

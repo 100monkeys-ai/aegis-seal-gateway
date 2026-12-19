@@ -81,7 +81,8 @@ pub struct McpReply {
     pub status: u16,
     /// The `MCP-Session-Id` the server issued, if it issued one.
     pub session_id: Option<String>,
-    /// `Retry-After` in seconds, when the server sent one.
+    /// The seconds the server asked the caller to wait, when it said
+    /// ([`retry_after_of`]).
     pub retry_after: Option<u64>,
     /// The JSON-RPC response to the request sent (a 2xx answer), or the
     /// JSON-RPC error object a non-2xx body held; `None` for a 202 or a body
@@ -200,7 +201,12 @@ impl McpHttpClient {
                 .map(ToString::to_string)
         };
         let session = header("mcp-session-id");
-        let retry_after = header("retry-after").and_then(|v| v.trim().parse().ok());
+        let retry_after = retry_after_of(
+            header("retry-after").as_deref(),
+            header("ratelimit").as_deref(),
+            header("ratelimit-reset").as_deref(),
+            chrono::Utc::now(),
+        );
         let event_stream = header("content-type")
             .map(|v| v.to_ascii_lowercase().starts_with("text/event-stream"))
             .unwrap_or(false);
@@ -232,6 +238,38 @@ impl McpHttpClient {
             error_body,
         })
     }
+}
+
+/// The seconds a rate-limited server asks the caller to wait, from the
+/// first of its fields that says: `Retry-After` as seconds or as an HTTP
+/// date (RFC 9110 10.2.3), then the `RateLimit` field's `t=<seconds>`
+/// (draft-ietf-httpapi-ratelimit-headers), then `RateLimit-Reset` in
+/// seconds. A date already past waits nothing. `None` when no field says.
+pub(crate) fn retry_after_of(
+    retry_after: Option<&str>,
+    ratelimit: Option<&str>,
+    ratelimit_reset: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<u64> {
+    if let Some(value) = retry_after.map(str::trim) {
+        if let Ok(seconds) = value.parse::<u64>() {
+            return Some(seconds);
+        }
+        if let Ok(at) = chrono::DateTime::parse_from_rfc2822(value) {
+            let wait = at.with_timezone(&chrono::Utc) - now;
+            return Some(wait.num_seconds().max(0) as u64);
+        }
+    }
+    if let Some(field) = ratelimit {
+        let reset = field
+            .split([';', ','])
+            .filter_map(|part| part.trim().strip_prefix("t="))
+            .find_map(|n| n.trim().parse::<u64>().ok());
+        if reset.is_some() {
+            return reset;
+        }
+    }
+    ratelimit_reset.and_then(|v| v.trim().parse().ok())
 }
 
 /// Whether a body is a JSON object carrying an `error` or a `message` field.
@@ -516,5 +554,38 @@ mod tests {
         let value = response_in_event(event, Some(&serde_json::json!(7))).expect("the response");
         assert_eq!(value["result"]["ok"], true);
         assert!(response_in_event(event, Some(&serde_json::json!(8))).is_none());
+    }
+}
+
+#[cfg(test)]
+mod retry_after_tests {
+    use super::retry_after_of;
+    use chrono::TimeZone;
+
+    #[test]
+    fn each_field_a_server_may_use_says_how_long_to_wait() {
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 5, 0, 6, 49).unwrap();
+        assert_eq!(retry_after_of(Some(" 7 "), None, None, now), Some(7));
+        assert_eq!(
+            retry_after_of(Some("Sat, 05 Dec 2026 00:08:19 GMT"), None, None, now),
+            Some(90)
+        );
+        assert_eq!(
+            retry_after_of(Some("Sat, 05 Dec 2026 00:00:00 GMT"), None, None, now),
+            Some(0),
+            "a date already past waits nothing"
+        );
+        assert_eq!(
+            retry_after_of(None, Some("\"api\";r=0;t=42"), None, now),
+            Some(42)
+        );
+        assert_eq!(retry_after_of(None, None, Some("13"), now), Some(13));
+        assert_eq!(
+            retry_after_of(Some("soon"), Some("\"api\";r=0;t=5"), None, now),
+            Some(5),
+            "an unreadable Retry-After gives way to the next field"
+        );
+        assert_eq!(retry_after_of(None, Some("\"api\";r=0"), None, now), None);
+        assert_eq!(retry_after_of(None, None, None, now), None);
     }
 }

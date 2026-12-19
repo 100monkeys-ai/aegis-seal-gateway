@@ -33,6 +33,7 @@ pub struct RegisterSpecRequest {
     request_body = RegisterSpecRequest,
     responses(
         (status = 200, description = "Spec registered"),
+        (status = 409, description = "A spec of this name is already registered in the caller's namespace"),
         (status = 400, description = "Validation error"),
         (status = 401, description = "Unauthorized"),
     ),
@@ -207,6 +208,7 @@ pub struct RegisterWorkflowRequest {
     responses(
         (status = 200, description = "Workflow registered"),
         (status = 400, description = "Validation error"),
+        (status = 409, description = "A workflow of this name is already registered in the caller's namespace"),
         (status = 401, description = "Unauthorized"),
     ),
     security(("bearer_jwt" = [])),
@@ -360,7 +362,7 @@ pub struct RegisterCliToolRequest {
         (status = 200, description = "CLI tool registered"),
         (status = 400, description = "Validation error"),
         (status = 403, description = "The name is a global tool's, to a tenant's operator"),
-        (status = 409, description = "Another tenant holds the name"),
+        (status = 409, description = "The name was taken in the caller's namespace by a concurrent registration"),
         (status = 401, description = "Unauthorized"),
     ),
     security(("bearer_jwt" = [])),
@@ -381,12 +383,12 @@ pub async fn register_cli_tool(
         tenant_id: tenant.tenant_id.clone(),
     };
     tool.validate().map_err(error_response)?;
+    let caller = tenant.tenant_id.as_deref();
     let existing = state
         .cli_tools
-        .find_by_name(&tool.name)
+        .find_by_name(caller, &tool.name)
         .await
         .map_err(error_response)?;
-    let caller = tenant.tenant_id.as_deref();
     claim(
         existing.as_ref(),
         |t| reach(caller, t.tenant_id.as_deref()),
@@ -452,16 +454,16 @@ pub async fn delete_cli_tool(
     Extension(tenant): Extension<TenantContext>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let caller = tenant.tenant_id.as_deref();
     let found = state
         .cli_tools
-        .find_by_name(&name)
+        .find_by_name(caller, &name)
         .await
         .map_err(error_response)?;
-    let caller = tenant.tenant_id.as_deref();
     change(found, |t| reach(caller, t.tenant_id.as_deref()), "cli tool").map_err(error_response)?;
     state
         .cli_tools
-        .delete(&name)
+        .delete(caller, &name)
         .await
         .map_err(error_response)?;
     Ok(Json(json!({"deleted": true})))
@@ -759,7 +761,7 @@ pub struct UpsertSecurityContextRequest {
         (status = 200, description = "Security context saved"),
         (status = 400, description = "Validation error"),
         (status = 403, description = "The name is a global context's, to a tenant's operator"),
-        (status = 409, description = "Another tenant holds the name"),
+        (status = 409, description = "The name was taken in the caller's namespace by a concurrent registration"),
         (status = 401, description = "Unauthorized"),
     ),
     security(("bearer_jwt" = [])),
@@ -774,12 +776,12 @@ pub async fn upsert_security_context(
             "security context name cannot be empty".to_string(),
         )));
     }
+    let caller = tenant.tenant_id.as_deref();
     let existing = state
         .security_contexts
-        .find_by_name(&req.name)
+        .find_by_name(caller, &req.name)
         .await
         .map_err(error_response)?;
-    let caller = tenant.tenant_id.as_deref();
     claim(
         existing.as_ref(),
         |c| reach(caller, c.tenant_id.as_deref()),
@@ -839,12 +841,12 @@ pub async fn get_security_context(
     Extension(tenant): Extension<TenantContext>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let caller = tenant.tenant_id.as_deref();
     let found = state
         .security_contexts
-        .find_by_name(&name)
+        .find_by_name(caller, &name)
         .await
         .map_err(error_response)?;
-    let caller = tenant.tenant_id.as_deref();
     let context = read(
         found,
         |c| reach(caller, c.tenant_id.as_deref()),

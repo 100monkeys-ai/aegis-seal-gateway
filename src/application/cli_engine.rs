@@ -108,9 +108,17 @@ impl CliEngine {
             }
         }
 
+        // The tool's name resolves in the invocation's tenant: its own tool,
+        // else a global one. The tenant was checked against the
+        // authenticated one above.
+        let tenant = invocation
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|tenant| !tenant.is_empty());
         let tool = self
             .cli_tools
-            .find_by_name(&invocation.tool_name)
+            .find_by_name(tenant, &invocation.tool_name)
             .await?
             .ok_or_else(|| GatewayError::NotFound("CLI tool not found".to_string()))?;
 
@@ -439,7 +447,11 @@ mod tests {
             Ok(())
         }
 
-        async fn find_by_name(&self, name: &str) -> Result<Option<EphemeralCliTool>, GatewayError> {
+        async fn find_by_name(
+            &self,
+            _tenant: Option<&str>,
+            name: &str,
+        ) -> Result<Option<EphemeralCliTool>, GatewayError> {
             Ok(self.tools.read().await.get(name).cloned())
         }
 
@@ -462,7 +474,7 @@ mod tests {
                 .collect())
         }
 
-        async fn delete(&self, name: &str) -> Result<(), GatewayError> {
+        async fn delete(&self, _tenant: Option<&str>, name: &str) -> Result<(), GatewayError> {
             self.tools.write().await.remove(name);
             Ok(())
         }

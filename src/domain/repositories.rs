@@ -57,12 +57,61 @@ pub trait SealSessionRepository: Send + Sync {
         &self,
         execution_id: &str,
     ) -> Result<Option<SealSessionRecord>, GatewayError>;
-    /// List active sessions visible to `tenant_id`. Pass `None` to return all active sessions.
+    /// List active sessions visible to `tenant_id`: status Active and not yet
+    /// expired. Pass `None` to return all active sessions.
     async fn list_active_for_tenant(
         &self,
         tenant_id: Option<&str>,
     ) -> Result<Vec<SealSessionRecord>, GatewayError>;
     async fn delete_by_execution_id(&self, execution_id: &str) -> Result<bool, GatewayError>;
+    /// How many sessions are Active and unexpired at `now`, counted in the
+    /// database: no row leaves it.
+    async fn count_active(&self, now: DateTime<Utc>) -> Result<u64, GatewayError>;
+    /// Delete at most `limit` sessions, of any status, whose expiry is before
+    /// `before`; the number deleted. One batch: [`purge_expired_sessions`]
+    /// loops it.
+    async fn purge_expired_batch(
+        &self,
+        before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, GatewayError>;
+}
+
+/// A session's expiry as the gateway stores it: chrono's RFC 3339 in UTC
+/// (`…+00:00`). Both stores keep `expires_at` as this text and compare it as
+/// text, byte by byte (SQLite's BINARY, Postgres `COLLATE "C"`). That is
+/// chronological for this format: the same width up to the seconds, and a
+/// fraction of 0, 3, 6 or 9 digits whose absence sorts first (`+` < `.` <
+/// digits).
+pub fn session_expiry_text(at: DateTime<Utc>) -> String {
+    at.to_rfc3339()
+}
+
+/// Rows per batch of [`purge_expired_sessions`].
+pub const SESSION_PURGE_BATCH: u32 = 1000;
+
+/// Delete every session whose expiry is before `before`, a batch of
+/// [`SESSION_PURGE_BATCH`] at a time with `pause` between batches, so a large
+/// first purge never holds a pooled connection for long nor arrives as one
+/// burst. Several gateways may run it on one database at once: each batch is
+/// a plain `DELETE` of rows already dead, so a row another gateway removed
+/// first is simply not counted here. Returns the number this caller deleted.
+pub async fn purge_expired_sessions(
+    repo: &dyn SealSessionRepository,
+    before: DateTime<Utc>,
+    pause: std::time::Duration,
+) -> Result<u64, GatewayError> {
+    let mut total = 0u64;
+    loop {
+        let removed = repo
+            .purge_expired_batch(before, SESSION_PURGE_BATCH)
+            .await?;
+        total += removed;
+        if removed < u64::from(SESSION_PURGE_BATCH) {
+            return Ok(total);
+        }
+        tokio::time::sleep(pause).await;
+    }
 }
 
 #[async_trait]
@@ -106,4 +155,48 @@ pub enum SealSessionStatus {
     Active,
     Expired,
     Revoked,
+}
+
+#[cfg(test)]
+mod session_expiry_tests {
+    use super::session_expiry_text;
+    use chrono::{TimeZone, Utc};
+
+    /// **The stores compare `expires_at` as text, so the text must sort as the
+    /// time does.** chrono writes a fraction of 0, 3, 6 or 9 digits, so values
+    /// one second apart can differ in length; byte order must still be
+    /// chronological, and every value must be UTC (`+00:00`).
+    #[test]
+    fn expiry_text_is_utc_and_sorts_chronologically() {
+        let base = Utc.with_ymd_and_hms(2026, 12, 13, 9, 59, 59).unwrap();
+        let mut times: Vec<_> = [
+            0i64,
+            1,
+            120,
+            500_000,
+            999_999_999,
+            1_000_000_000,
+            1_000_000_001,
+            1_500_000_000,
+            61_000_000_000,
+        ]
+        .iter()
+        .map(|ns| base + chrono::Duration::nanoseconds(*ns))
+        .collect();
+        times.push(Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap());
+        times.push(Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap());
+
+        for t in &times {
+            let text = session_expiry_text(*t);
+            assert!(text.ends_with("+00:00"), "{text} is not written in UTC");
+        }
+        let mut by_time = times.clone();
+        by_time.sort();
+        let mut by_text = times.clone();
+        by_text.sort_by_key(|t| session_expiry_text(*t));
+        assert_eq!(
+            by_text, by_time,
+            "the stored text does not sort as the time does"
+        );
+    }
 }

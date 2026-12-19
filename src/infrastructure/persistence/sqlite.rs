@@ -5,6 +5,7 @@ use sqlx::Row;
 use std::str::FromStr;
 use uuid::Uuid;
 
+use crate::domain::session_expiry_text;
 use crate::domain::{
     ApiSpec, ApiSpecId, ApiSpecRepository, ApiSpecSummary, EphemeralCliTool,
     EphemeralCliToolRepository, EphemeralCliToolSummary, JtiRepository, SealSessionRecord,
@@ -393,7 +394,7 @@ impl SealSessionRepository for SqliteStore {
         .bind(session.public_key_b64)
         .bind(session.security_token)
         .bind(serde_json::to_string(&session.session_status)?)
-        .bind(session.expires_at.to_rfc3339())
+        .bind(session_expiry_text(session.expires_at))
         .bind(serde_json::to_string(&session.allowed_tool_patterns)?)
         .bind(session.tenant_id)
         .execute(&self.pool)
@@ -419,17 +420,20 @@ impl SealSessionRepository for SqliteStore {
         &self,
         tenant_id: Option<&str>,
     ) -> Result<Vec<SealSessionRecord>, GatewayError> {
+        let now = session_expiry_text(Utc::now());
         let rows = if let Some(tid) = tenant_id {
             sqlx::query(
-                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND (tenant_id=? OR tenant_id IS NULL)",
+                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at > ? AND (tenant_id=? OR tenant_id IS NULL)",
             )
+            .bind(now)
             .bind(tid)
             .fetch_all(&self.pool)
             .await?
         } else {
             sqlx::query(
-                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"'",
+                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at > ?",
             )
+            .bind(now)
             .fetch_all(&self.pool)
             .await?
         };
@@ -444,6 +448,34 @@ impl SealSessionRepository for SqliteStore {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn count_active(&self, now: chrono::DateTime<Utc>) -> Result<u64, GatewayError> {
+        let count: i64 = sqlx::query(
+            "SELECT COUNT(*) FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at > ?",
+        )
+        .bind(session_expiry_text(now))
+        .fetch_one(&self.pool)
+        .await?
+        .try_get(0)?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    async fn purge_expired_batch(
+        &self,
+        before: chrono::DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, GatewayError> {
+        let result = sqlx::query(
+            "DELETE FROM seal_sessions WHERE execution_id IN (\
+                 SELECT execution_id FROM seal_sessions WHERE expires_at < ? LIMIT ?\
+             )",
+        )
+        .bind(session_expiry_text(before))
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 }
 
@@ -581,5 +613,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         second.expect("the second connect reuses the schema it finds");
+    }
+
+    /// **Active means status Active and not yet expired**, in the SQLite
+    /// store as in Postgres; and the purge removes what expired before the
+    /// cutoff, whatever its status.
+    #[tokio::test]
+    async fn sqlite_active_count_list_and_purge_honour_expiry() {
+        use crate::domain::{
+            purge_expired_sessions, SealSessionRecord, SealSessionRepository, SealSessionStatus,
+        };
+        use chrono::Utc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "aegis-seal-gateway-sqlite-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let url = format!("sqlite://{}", dir.join("gateway.db").display());
+        let store = SqliteStore::new(&url).await.expect("a store");
+        let now = Utc::now();
+        let hour = chrono::Duration::hours(1);
+        for (id, status, expires_at) in [
+            ("live", SealSessionStatus::Active, now + hour),
+            ("expired", SealSessionStatus::Active, now - hour),
+            ("long-expired", SealSessionStatus::Active, now - hour * 3),
+            ("revoked", SealSessionStatus::Revoked, now + hour),
+        ] {
+            SealSessionRepository::save(
+                &store,
+                SealSessionRecord {
+                    execution_id: id.to_string(),
+                    agent_id: "agent".to_string(),
+                    security_context: "ctx".to_string(),
+                    public_key_b64: "AAAA".to_string(),
+                    security_token: "token".to_string(),
+                    session_status: status,
+                    expires_at,
+                    allowed_tool_patterns: vec!["*".to_string()],
+                    tenant_id: None,
+                },
+            )
+            .await
+            .expect("save");
+        }
+
+        let count = store.count_active(now).await.expect("count");
+        let listed: Vec<String> = store
+            .list_active_for_tenant(None)
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|s| s.execution_id)
+            .collect();
+        let removed = purge_expired_sessions(&store, now - hour * 2, std::time::Duration::ZERO)
+            .await
+            .expect("purge");
+        let remaining = store.find_by_execution_id("expired").await.expect("find");
+        let gone = store
+            .find_by_execution_id("long-expired")
+            .await
+            .expect("find");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(count, 1, "the gauge's count");
+        assert_eq!(listed, vec!["live".to_string()], "the operator's list");
+        assert_eq!(removed, 1, "only the session expired before the cutoff");
+        assert!(remaining.is_some(), "a session inside the grace is kept");
+        assert!(
+            gone.is_none(),
+            "a session expired before the cutoff is purged"
+        );
     }
 }

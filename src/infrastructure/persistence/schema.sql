@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS seal_sessions (
   tenant_id TEXT
 );
 
+CREATE INDEX IF NOT EXISTS seal_sessions_expires_at_idx ON seal_sessions (expires_at);
+
 CREATE TABLE IF NOT EXISTS security_contexts (
   name TEXT PRIMARY KEY,
   capabilities TEXT NOT NULL,

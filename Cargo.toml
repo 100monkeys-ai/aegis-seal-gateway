@@ -18,6 +18,12 @@ include = [
     "proto-vendor/aegis/seal_gateway.proto",
 ]
 
+[features]
+# Lets `spec.auth.disabled` (SEAL_GATEWAY_AUTH_DISABLED) start a gateway
+# whose operator routes need no token. Development only: no published
+# build turns it on, and a build without it refuses to start that way.
+dev-auth-disabled = []
+
 [dependencies]
 anyhow = "1.0"
 async-trait = "0.1"

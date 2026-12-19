@@ -250,6 +250,10 @@ async fn build_state_dialling(
         }
     }
 
+    // Made per process and never stored: a value sealed to an earlier
+    // process's key is refused CREDENTIAL_KEY_STALE, and the sealer fetches
+    // the key again (ADR-167 D11.2).
+    let credential_key = Arc::new(infrastructure::credential_seal::CredentialKey::generate());
     let http_client = HttpClient::new()?;
     let credential_resolver = CredentialResolver::new(config.clone());
     let semantic_gate = SemanticGate::new(config.semantic_judge_url.clone());
@@ -267,6 +271,7 @@ async fn build_state_dialling(
         semantic_gate,
         event_store.clone(),
         config.clone(),
+        credential_key.clone(),
     );
     let native_tool_engine = config
         .orchestrator_url
@@ -305,6 +310,7 @@ async fn build_state_dialling(
         audit_store: event_store,
         invocation_service: invocation,
         explorer_service: explorer,
+        credential_key,
     };
     Ok((state, jti_repo))
 }
@@ -336,6 +342,7 @@ fn build_http_router(state: AppState) -> Router {
         )
         .route("/v1/cli-tools", post(register_cli_tool).get(list_cli_tools))
         .route("/v1/cli-tools/{name}", delete(delete_cli_tool))
+        .route("/v1/seal/credential-key", get(get_credential_key))
         .route(
             "/v1/seal/sessions",
             post(upsert_seal_session).get(list_seal_sessions),

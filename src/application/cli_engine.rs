@@ -12,6 +12,7 @@ use crate::application::semantic_gate::{SemanticDecision, SemanticGate};
 use crate::domain::{CredentialResolutionPath, EphemeralCliToolRepository, GatewayEvent};
 use crate::infrastructure::auth::IdentityKind;
 use crate::infrastructure::config::GatewayConfig;
+use crate::infrastructure::credential_seal::{CredentialKey, SealedCredential};
 use crate::infrastructure::errors::GatewayError;
 use crate::infrastructure::persistence::EventStore;
 
@@ -25,6 +26,8 @@ pub struct CliEngine {
     nfs_server_host: String,
     nfs_port: u16,
     nfs_mount_port: u16,
+    /// This process's key for credentials sealed to it (ADR-167 D11.2).
+    credential_key: Arc<CredentialKey>,
 }
 
 pub struct CliInvocation {
@@ -47,6 +50,9 @@ pub struct CliInvocation {
     /// Identity kind from the verified caller credentials. Service accounts
     /// may delegate `tenant_id` per ADR-100; consumers may not.
     pub authenticated_identity_kind: IdentityKind,
+    /// The tool's tenant secret, sealed to this gateway for this call by the
+    /// orchestrator (ADR-167 D11.2); `None` for a tool that names none.
+    pub sealed_credential: Option<SealedCredential>,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +70,7 @@ impl CliEngine {
         semantic_gate: SemanticGate,
         event_store: Arc<dyn EventStore>,
         config: GatewayConfig,
+        credential_key: Arc<CredentialKey>,
     ) -> Self {
         Self {
             cli_tools,
@@ -74,6 +81,7 @@ impl CliEngine {
             nfs_server_host: config.nfs_server_host,
             nfs_port: config.nfs_port,
             nfs_mount_port: config.nfs_mount_port,
+            credential_key,
         }
     }
 
@@ -150,6 +158,12 @@ impl CliEngine {
             }
             SemanticDecision::Allowed => {}
         }
+
+        // The tool's tenant secret, opened before anything runs (ADR-167
+        // D11.2). It lives in this value, zeroed on drop, and in the
+        // container CLI's environment; never in an argument, a log, an event
+        // or the answer.
+        let secret = self.open_credential(&tool, &invocation, tenant)?;
 
         let registry_for_logout = if let Some(path) = &tool.registry_credential_path {
             let resolution_path_label = credential_path_label(path);
@@ -247,6 +261,13 @@ impl CliEngine {
             ));
         }
         cmd.arg("-w").arg("/workspace");
+        if let Some((name, value)) = &secret {
+            // By name only: the container CLI reads the value from its own
+            // environment, so it is not on any command line.
+            cmd.arg("--env")
+                .arg(name.as_str())
+                .env(name.as_str(), value.as_str());
+        }
 
         cmd.arg(&tool.docker_image)
             .arg(&invocation.command)
@@ -286,6 +307,10 @@ impl CliEngine {
         }
 
         let (mut stdout, mut stderr, status_res) = run_output;
+        if let Some((_, value)) = &secret {
+            stdout = scrub(&stdout, value.as_bytes());
+            stderr = scrub(&stderr, value.as_bytes());
+        }
         if stdout.len() > 1_048_576 {
             stdout.truncate(1_048_576);
         }
@@ -318,6 +343,70 @@ impl CliEngine {
             "stderr": String::from_utf8_lossy(&stderr).to_string()
         }))
     }
+}
+
+impl CliEngine {
+    /// The tool's secret, as `(env, value)`, opened from the call's sealed
+    /// credential; `None` for a tool that names none. Refused when a tool
+    /// that names one gets none, when the value was sealed to another key or
+    /// for another call, and when a tool that names none is handed one.
+    fn open_credential(
+        &self,
+        tool: &crate::domain::EphemeralCliTool,
+        invocation: &CliInvocation,
+        tenant: Option<&str>,
+    ) -> Result<Option<(String, zeroize::Zeroizing<String>)>, GatewayError> {
+        use crate::infrastructure::credential_seal::CallBinding;
+        use crate::infrastructure::errors::RefusalCode;
+        match (&tool.credential, &invocation.sealed_credential) {
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err(GatewayError::refused(
+                RefusalCode::InvalidArguments,
+                format!(
+                    "CLI tool '{}' runs with no credential; the call carries one.",
+                    tool.name
+                ),
+            )),
+            (Some(_), None) => Err(GatewayError::refused(
+                RefusalCode::CredentialMissing,
+                format!(
+                    "CLI tool '{}' runs with its tenant secret, and the call carries none.",
+                    tool.name
+                ),
+            )),
+            (Some(credential), Some(sealed)) => {
+                let value = self.credential_key.open(
+                    sealed,
+                    CallBinding {
+                        execution_id: &invocation.execution_id,
+                        tool_name: &invocation.tool_name,
+                        tenant_id: tenant.unwrap_or(""),
+                    },
+                )?;
+                Ok(Some((credential.env().to_string(), value)))
+            }
+        }
+    }
+}
+
+/// `output` with every occurrence of `secret` replaced by `[REDACTED]`.
+fn scrub(output: &[u8], secret: &[u8]) -> Vec<u8> {
+    const MARK: &[u8] = b"[REDACTED]";
+    if secret.is_empty() {
+        return output.to_vec();
+    }
+    let mut out = Vec::with_capacity(output.len());
+    let mut i = 0;
+    while i < output.len() {
+        if output[i..].starts_with(secret) {
+            out.extend_from_slice(MARK);
+            i += secret.len();
+        } else {
+            out.push(output[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 fn credential_path_label(path: &CredentialResolutionPath) -> &'static str {
@@ -493,7 +582,7 @@ mod tests {
         }
     }
 
-    fn test_config() -> GatewayConfig {
+    pub(super) fn test_config() -> GatewayConfig {
         GatewayConfig {
             bind_addr: "127.0.0.1:8089".to_string(),
             grpc_bind_addr: "127.0.0.1:50055".to_string(),
@@ -540,6 +629,7 @@ mod tests {
             registry_credential_path: Some(CredentialResolutionPath::HumanDelegated {
                 target_service: "ghcr.io".to_string(),
             }),
+            credential: None,
             tenant_id: None,
         })
         .await
@@ -551,6 +641,7 @@ mod tests {
             SemanticGate::new(None),
             Arc::new(NoopEventStore),
             test_config(),
+            Arc::new(CredentialKey::generate()),
         );
 
         let result = engine
@@ -571,6 +662,7 @@ mod tests {
                 allow_human_delegated_credentials: false,
                 authenticated_tenant: None,
                 authenticated_identity_kind: IdentityKind::Consumer,
+                sealed_credential: None,
             })
             .await;
 
@@ -586,6 +678,7 @@ mod tests {
             require_semantic_judge: false,
             default_timeout_seconds: 30,
             registry_credential_path: None,
+            credential: None,
             tenant_id: None,
         }
     }
@@ -612,6 +705,7 @@ mod tests {
             allow_human_delegated_credentials: false,
             authenticated_tenant: authenticated_tenant.map(ToString::to_string),
             authenticated_identity_kind: identity_kind,
+            sealed_credential: None,
         }
     }
 
@@ -622,6 +716,7 @@ mod tests {
             SemanticGate::new(None),
             Arc::new(NoopEventStore),
             test_config(),
+            Arc::new(CredentialKey::generate()),
         )
     }
 
@@ -704,5 +799,273 @@ mod tests {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+fn tests_config() -> GatewayConfig {
+    tests::test_config()
+}
+
+/// A CLI tool's tenant secret reaches its one container and nothing else
+/// (AEGIS ADR-167 D11.2). The container CLI is a stand-in script that records
+/// its arguments and the secret's environment variable, then prints the
+/// secret on stdout and stderr, as a careless tool would.
+#[cfg(test)]
+mod tenant_secret_tests {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use async_trait::async_trait;
+    use tokio::sync::{Mutex, RwLock};
+
+    use super::*;
+    use crate::domain::{
+        CliToolCredential, EphemeralCliTool, EphemeralCliToolRepository, EphemeralCliToolSummary,
+    };
+    use crate::infrastructure::credential_seal::{seal, CallBinding};
+    use crate::infrastructure::errors::RefusalCode;
+
+    const CANARY: &str = "canary-7f3e-secret-value";
+    const ENV: &str = "CLOUDFLARE_API_TOKEN";
+
+    #[derive(Default)]
+    struct Tools(RwLock<HashMap<String, EphemeralCliTool>>);
+
+    #[async_trait]
+    impl EphemeralCliToolRepository for Tools {
+        async fn save(&self, tool: EphemeralCliTool) -> Result<(), GatewayError> {
+            self.0.write().await.insert(tool.name.clone(), tool);
+            Ok(())
+        }
+        async fn find_by_name(
+            &self,
+            _tenant: Option<&str>,
+            name: &str,
+        ) -> Result<Option<EphemeralCliTool>, GatewayError> {
+            Ok(self.0.read().await.get(name).cloned())
+        }
+        async fn list_for_tenant(
+            &self,
+            _tenant_id: Option<&str>,
+        ) -> Result<Vec<EphemeralCliToolSummary>, GatewayError> {
+            Ok(Vec::new())
+        }
+        async fn delete(&self, _tenant: Option<&str>, _name: &str) -> Result<(), GatewayError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Events(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl EventStore for Events {
+        async fn append_event(
+            &self,
+            event_type: &str,
+            payload: &serde_json::Value,
+        ) -> Result<(), GatewayError> {
+            self.0.lock().await.push(format!("{event_type} {payload}"));
+            Ok(())
+        }
+    }
+
+    struct Rig {
+        dir: PathBuf,
+        engine: CliEngine,
+        key: Arc<CredentialKey>,
+        events: Arc<Events>,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Rig {
+        async fn new(credential: Option<CliToolCredential>) -> Self {
+            let dir = std::env::temp_dir().join(format!("gw-cli-secret-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let cli = dir.join("container-cli");
+            std::fs::write(
+                &cli,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{d}/args'\nprintf '%s' \"${ENV}\" > '{d}/env'\necho \"deployed with ${ENV} to https://preview.example.pages.dev\"\necho \"debug: ${ENV}\" >&2\n",
+                    d = dir.display()
+                ),
+            )
+            .expect("write stand-in");
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+            let tools = Arc::new(Tools::default());
+            tools
+                .save(EphemeralCliTool {
+                    name: "wrangler-pages-deploy".to_string(),
+                    description: "deploy".to_string(),
+                    docker_image: "example/wrangler@sha256:00".to_string(),
+                    allowed_subcommands: vec!["pages".to_string()],
+                    require_semantic_judge: false,
+                    default_timeout_seconds: 30,
+                    registry_credential_path: None,
+                    credential,
+                    tenant_id: Some("tenant-a".to_string()),
+                })
+                .await
+                .expect("seed");
+            let mut config = super::tests_config();
+            config.container_cli = cli.display().to_string();
+            let key = Arc::new(CredentialKey::generate());
+            let events = Arc::new(Events::default());
+            let engine = CliEngine::new(
+                tools,
+                CredentialResolver::new(config.clone()),
+                SemanticGate::new(None),
+                events.clone(),
+                config,
+                key.clone(),
+            );
+            Self {
+                dir,
+                engine,
+                key,
+                events,
+            }
+        }
+
+        fn sealed_for(&self, execution_id: &str) -> SealedCredential {
+            seal(
+                &self.key.published(),
+                CallBinding {
+                    execution_id,
+                    tool_name: "wrangler-pages-deploy",
+                    tenant_id: "tenant-a",
+                },
+                CANARY,
+            )
+            .expect("seal")
+        }
+
+        fn invocation(&self, sealed: Option<SealedCredential>) -> CliInvocation {
+            CliInvocation {
+                execution_id: "exec-1".to_string(),
+                security_context: "internal".to_string(),
+                tool_name: "wrangler-pages-deploy".to_string(),
+                command: "pages".to_string(),
+                args: vec!["deploy".to_string(), "out".to_string()],
+                fsal_mounts: vec![CliFsalMount {
+                    volume_id: "vol-1".to_string(),
+                    mount_path: "/workspace".to_string(),
+                    read_only: true,
+                    remote_path: "/exec-1/vol-1".to_string(),
+                }],
+                tenant_id: Some("tenant-a".to_string()),
+                zaru_user_token: None,
+                allow_human_delegated_credentials: false,
+                authenticated_tenant: None,
+                authenticated_identity_kind: IdentityKind::ServiceAccount,
+                sealed_credential: sealed,
+            }
+        }
+
+        fn ran(&self) -> bool {
+            self.dir.join("args").exists()
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.dir.join(name)).unwrap_or_default()
+        }
+    }
+
+    fn tenant_secret() -> Option<CliToolCredential> {
+        Some(CliToolCredential::TenantSecret {
+            path: "cloudflare/pages-deploy".to_string(),
+            field: "token".to_string(),
+            env: ENV.to_string(),
+        })
+    }
+
+    #[tokio::test]
+    async fn the_secret_is_in_the_containers_environment_and_in_no_argument_answer_or_event() {
+        let rig = Rig::new(tenant_secret()).await;
+        let answer = rig
+            .engine
+            .invoke(rig.invocation(Some(rig.sealed_for("exec-1"))))
+            .await
+            .expect("the tool runs");
+
+        assert_eq!(
+            rig.read("env"),
+            CANARY,
+            "the container did not get the secret"
+        );
+        let args = rig.read("args");
+        assert!(
+            args.lines().any(|a| a == ENV),
+            "the variable is not passed by name: {args}"
+        );
+        assert!(!args.contains(CANARY), "the secret is on the command line");
+
+        let answer = answer.to_string();
+        assert!(
+            !answer.contains(CANARY),
+            "the secret is in the answer: {answer}"
+        );
+        assert!(
+            answer.contains("https://preview.example.pages.dev"),
+            "the rest of the output is kept: {answer}"
+        );
+        let events = rig.events.0.lock().await.join("\n");
+        assert!(!events.contains(CANARY), "the secret is in an event");
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_runs_with_a_secret_is_refused_without_it_before_it_runs() {
+        let rig = Rig::new(tenant_secret()).await;
+        let err = rig
+            .engine
+            .invoke(rig.invocation(None))
+            .await
+            .expect_err("no credential");
+        assert_eq!(
+            err.refusal_code(),
+            Some(RefusalCode::CredentialMissing),
+            "{err:?}"
+        );
+        assert!(!rig.ran());
+    }
+
+    #[tokio::test]
+    async fn a_secret_sealed_for_another_call_is_refused_before_the_tool_runs() {
+        let rig = Rig::new(tenant_secret()).await;
+        let err = rig
+            .engine
+            .invoke(rig.invocation(Some(rig.sealed_for("exec-other"))))
+            .await
+            .expect_err("sealed for another call");
+        assert_eq!(
+            err.refusal_code(),
+            Some(RefusalCode::CredentialKeyStale),
+            "{err:?}"
+        );
+        assert!(!rig.ran());
+    }
+
+    #[tokio::test]
+    async fn a_secret_for_a_tool_that_names_none_is_refused_before_it_runs() {
+        let rig = Rig::new(None).await;
+        let err = rig
+            .engine
+            .invoke(rig.invocation(Some(rig.sealed_for("exec-1"))))
+            .await
+            .expect_err("a tool with no credential");
+        assert_eq!(
+            err.refusal_code(),
+            Some(RefusalCode::InvalidArguments),
+            "{err:?}"
+        );
+        assert!(!rig.ran());
     }
 }

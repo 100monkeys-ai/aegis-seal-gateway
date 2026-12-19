@@ -336,6 +336,9 @@ impl InvocationService {
                     // consumer callers remain bound to their authenticated
                     // tenant.
                     authenticated_identity_kind: identity_kind,
+                    // An agent's SEAL call carries no tenant secret; a tool
+                    // that runs with one is called by the orchestrator.
+                    sealed_credential: None,
                 })
                 .await;
             let status = if result.is_ok() { "ok" } else { "error" };
@@ -449,6 +452,7 @@ impl InvocationService {
                     // against the verified caller, as for a SEAL call.
                     authenticated_tenant: caller.verified_tenant.clone(),
                     authenticated_identity_kind: caller.identity_kind,
+                    sealed_credential: None,
                 })
                 .await
         } else {

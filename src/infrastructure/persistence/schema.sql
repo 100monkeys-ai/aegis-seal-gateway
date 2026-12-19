@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS cli_tools (
   require_semantic_judge INTEGER NOT NULL,
   default_timeout_seconds INTEGER NOT NULL,
   registry_credential_path TEXT,
+  credential TEXT,
   tenant_id TEXT
 );
 

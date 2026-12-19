@@ -636,3 +636,63 @@ async fn a_grpc_caller_bound_to_one_tenant_cannot_invoke_for_another() {
         .expect_err("tenant-b holds no such tool");
     assert!(is_not_found(&own), "{own:?}");
 }
+
+/// A tenant registers its CLI tool with the secret it runs with, named by
+/// where it is in the tenant's vault (ADR-167 D11.2).
+#[tokio::test]
+async fn a_cli_tool_registers_with_its_tenant_secret_named_by_path() {
+    let gw = Gateway::new().await;
+    let mut body = cli_tool_body("wrangler-pages-deploy", "example/wrangler@sha256:00");
+    body["credential"] = json!({"TenantSecret": {
+        "path": "cloudflare/pages-deploy", "field": "token", "env": "CLOUDFLARE_API_TOKEN"
+    }});
+    gw.ok(Method::POST, "/v1/cli-tools", A, Some(body.clone()))
+        .await;
+    let tool = gw
+        .state
+        .cli_tools
+        .find_by_name(A, "wrangler-pages-deploy")
+        .await
+        .expect("read")
+        .expect("registered");
+    assert_eq!(
+        tool.credential,
+        Some(crate::domain::CliToolCredential::TenantSecret {
+            path: "cloudflare/pages-deploy".to_string(),
+            field: "token".to_string(),
+            env: "CLOUDFLARE_API_TOKEN".to_string(),
+        })
+    );
+
+    body["name"] = json!("climbs-out");
+    body["credential"]["TenantSecret"]["path"] = json!("../tenant-b/cloudflare");
+    let (status, _) = gw.call(Method::POST, "/v1/cli-tools", A, Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// The key a CLI tool's secret is sealed to is published to operators, and
+/// what is sealed to it opens in this gateway (ADR-167 D11.2).
+#[tokio::test]
+async fn the_credential_key_is_published_and_opens_what_is_sealed_to_it() {
+    use crate::infrastructure::credential_seal::{seal, CallBinding, PublishedCredentialKey};
+    let gw = Gateway::new().await;
+    let published: PublishedCredentialKey = serde_json::from_value(
+        gw.ok(Method::GET, "/v1/seal/credential-key", SYSTEM, None)
+            .await,
+    )
+    .expect("a published key");
+    let call = CallBinding {
+        execution_id: "exec-1",
+        tool_name: "wrangler-pages-deploy",
+        tenant_id: "tenant-a",
+    };
+    let sealed = seal(&published, call, "value").expect("seal");
+    assert_eq!(
+        gw.state
+            .credential_key
+            .open(&sealed, call)
+            .expect("open")
+            .as_str(),
+        "value"
+    );
+}

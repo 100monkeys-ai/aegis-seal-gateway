@@ -8,6 +8,10 @@ WORKDIR /workspace
 COPY aegis-seal-gateway/ ./aegis-seal-gateway/
 COPY aegis-proto/ ./aegis-proto/
 WORKDIR /workspace/aegis-seal-gateway
+# The commit the image is built from, named by aegis_gateway_build_info;
+# docker-publish passes it. Empty for a local build, which reads "unknown".
+ARG AEGIS_BUILD_COMMIT=""
+ENV AEGIS_BUILD_COMMIT=${AEGIS_BUILD_COMMIT}
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim

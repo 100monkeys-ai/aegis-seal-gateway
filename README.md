@@ -104,6 +104,10 @@ spec:
     seal_jwt_public_key_pem: ""
     seal_jwt_issuer: "aegis-orchestrator"
     seal_jwt_audience: "aegis-agents"
+    # The orchestrator's published SEAL signing keys, and the issuer (its
+    # origin) a token verified against them names. Set together, or not at all.
+    seal_jwt_jwks_uri: ""
+    seal_jwt_jwks_issuer: ""
   credentials:
     openbao_addr: null
     openbao_token: null
@@ -139,6 +143,12 @@ spec:
   token's `iss` must equal exactly
 - `SEAL_GATEWAY_SEAL_JWT_AUDIENCE` (required) — the audience a SEAL security
   token's `aud` must name exactly
+- `SEAL_GATEWAY_SEAL_JWT_JWKS_URI` and `SEAL_GATEWAY_SEAL_JWT_JWKS_ISSUER` —
+  the orchestrator's published SEAL signing keys and its origin, set together.
+  With them, a SEAL security token whose header carries a `kid` is verified
+  against the published key of that `kid` and must name this issuer; it is
+  never tried on the pinned PEM. A token without a `kid` is verified against
+  `SEAL_GATEWAY_SEAL_JWT_PUBLIC_KEY_PEM` and `SEAL_GATEWAY_SEAL_JWT_ISSUER`.
 - `SEAL_GATEWAY_AUTH_DISABLED` (default: `false`) — development only: a
   gateway built without the cargo feature `dev-auth-disabled` refuses to
   start with it set

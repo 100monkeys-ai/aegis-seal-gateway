@@ -26,6 +26,8 @@ spec:
     seal_jwt_public_key_pem: ""
     seal_jwt_issuer: "aegis-orchestrator"
     seal_jwt_audience: "aegis-agents"
+    seal_jwt_jwks_uri: ""
+    seal_jwt_jwks_issuer: ""
 
   credentials:
     openbao_addr: null

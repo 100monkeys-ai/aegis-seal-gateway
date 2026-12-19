@@ -660,6 +660,7 @@ mod tests {
             grpc_tls: None,
             seal_body_limit_bytes: crate::domain::config_manifest::DEFAULT_SEAL_BODY_LIMIT_BYTES,
             mcp_servers: Vec::new(),
+            security_contexts: Vec::new(),
         }
     }
 

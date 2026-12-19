@@ -544,13 +544,14 @@ fn seal_session_from_pg_row(
 impl SecurityContextRepository for PostgresStore {
     async fn save(&self, context: SecurityContext) -> Result<(), GatewayError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            r#"INSERT INTO security_contexts(name, capabilities, deny_list, description, tenant_id, cli_egress)
-               VALUES ($1, $2, $3, $4, $5, $6)
+            r#"INSERT INTO security_contexts(name, capabilities, deny_list, description, tenant_id, cli_egress, source)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)
                ON CONFLICT {} DO UPDATE SET
                  capabilities = EXCLUDED.capabilities,
                  deny_list = EXCLUDED.deny_list,
                  description = EXCLUDED.description,
-                 cli_egress = EXCLUDED.cli_egress"#,
+                 cli_egress = EXCLUDED.cli_egress,
+                 source = EXCLUDED.source"#,
             name_conflict_target(context.tenant_id.as_deref())
         )))
         .bind(context.name)
@@ -559,6 +560,18 @@ impl SecurityContextRepository for PostgresStore {
         .bind(context.description)
         .bind(context.tenant_id)
         .bind(serde_json::to_string(&context.cli_egress)?)
+        .bind(context.source.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn delete(&self, tenant: Option<&str>, name: &str) -> Result<(), GatewayError> {
+        sqlx::query(
+            "DELETE FROM security_contexts WHERE name=$1 AND tenant_id IS NOT DISTINCT FROM $2",
+        )
+        .bind(name)
+        .bind(tenant)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -570,7 +583,7 @@ impl SecurityContextRepository for PostgresStore {
         name: &str,
     ) -> Result<Option<SecurityContext>, GatewayError> {
         let row = sqlx::query(
-            "SELECT name, capabilities, deny_list, description, tenant_id, cli_egress FROM security_contexts WHERE name = $1 AND (tenant_id=$2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
+            "SELECT name, capabilities, deny_list, description, tenant_id, cli_egress, source FROM security_contexts WHERE name = $1 AND (tenant_id=$2 OR tenant_id IS NULL) ORDER BY tenant_id IS NULL LIMIT 1",
         )
         .bind(name)
         .bind(tenant)
@@ -578,6 +591,9 @@ impl SecurityContextRepository for PostgresStore {
         .await?;
         row.map(|r| {
             Ok(SecurityContext {
+                source: crate::domain::SecurityContextSource::from_stored(
+                    &r.try_get::<String, _>("source")?,
+                ),
                 cli_egress: serde_json::from_str(&r.try_get::<String, _>("cli_egress")?)?,
                 name: r.try_get("name")?,
                 capabilities: serde_json::from_str(&r.try_get::<String, _>("capabilities")?)?,
@@ -594,7 +610,7 @@ impl SecurityContextRepository for PostgresStore {
         tenant_id: Option<&str>,
     ) -> Result<Vec<SecurityContext>, GatewayError> {
         let rows = sqlx::query(
-            "SELECT name, capabilities, deny_list, description, tenant_id, cli_egress FROM security_contexts WHERE tenant_id=$1 OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM security_contexts own WHERE own.tenant_id=$1 AND own.name=security_contexts.name)) ORDER BY name",
+            "SELECT name, capabilities, deny_list, description, tenant_id, cli_egress, source FROM security_contexts WHERE tenant_id=$1 OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM security_contexts own WHERE own.tenant_id=$1 AND own.name=security_contexts.name)) ORDER BY name",
         )
         .bind(tenant_id)
         .fetch_all(&self.pool)
@@ -602,6 +618,9 @@ impl SecurityContextRepository for PostgresStore {
         rows.into_iter()
             .map(|row| {
                 Ok(SecurityContext {
+                    source: crate::domain::SecurityContextSource::from_stored(
+                        &row.try_get::<String, _>("source")?,
+                    ),
                     cli_egress: serde_json::from_str(&row.try_get::<String, _>("cli_egress")?)?,
                     name: row.try_get("name")?,
                     capabilities: serde_json::from_str(&row.try_get::<String, _>("capabilities")?)?,

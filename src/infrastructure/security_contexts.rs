@@ -131,13 +131,20 @@ pub async fn sync_declared_security_contexts(
     for context in declared {
         repository.save(context.clone()).await?;
     }
+    let mut removed = Vec::new();
     for stored in repository.list_for_tenant(None).await? {
         if stored.source == SecurityContextSource::Config
             && !declared.iter().any(|context| context.name == stored.name)
         {
             repository.delete(None, &stored.name).await?;
+            removed.push(stored.name);
         }
     }
+    tracing::info!(
+        applied = ?declared.iter().map(|context| context.name.as_str()).collect::<Vec<_>>(),
+        removed = ?removed,
+        "declared security contexts synced"
+    );
     Ok(())
 }
 

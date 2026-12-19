@@ -8,6 +8,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::application::credential_resolver::{CredentialResolver, RegistryCredentials};
+use crate::application::egress_proxy_runner::{self, EgressPlan};
 use crate::application::semantic_gate::{SemanticDecision, SemanticGate};
 use crate::domain::{CredentialResolutionPath, EphemeralCliToolRepository, GatewayEvent};
 use crate::infrastructure::auth::IdentityKind;
@@ -29,6 +30,12 @@ pub struct CliEngine {
     /// The container network a tool that reaches the network runs on
     /// (ADR-167 D11.3); `None` refuses such a tool.
     egress_network: Option<String>,
+    /// The internal network such a tool is confined to, with its proxy
+    /// (ADR-167 D11.8); `None` refuses such a tool.
+    egress_internal_network: Option<String>,
+    /// The image the per-call egress proxy runs from; `None` refuses such a
+    /// tool.
+    egress_proxy_image: Option<String>,
     /// This process's key for credentials sealed to it (ADR-167 D11.2).
     credential_key: Arc<CredentialKey>,
 }
@@ -87,6 +94,8 @@ impl CliEngine {
             nfs_port: config.nfs_port,
             nfs_mount_port: config.nfs_mount_port,
             egress_network: config.cli_egress_network,
+            egress_internal_network: config.cli_egress_internal_network,
+            egress_proxy_image: config.cli_egress_proxy_image,
             credential_key,
         }
     }
@@ -169,7 +178,7 @@ impl CliEngine {
         // D11.2). It lives in this value, zeroed on drop, and in the
         // container CLI's environment; never in an argument, a log, an event
         // or the answer.
-        let network = self.network_for(&tool, &invocation)?;
+        let egress = self.egress_plan(&tool, &invocation)?;
         let secret = self.open_credential(&tool, &invocation, tenant)?;
 
         let registry_for_logout = if let Some(path) = &tool.registry_credential_path {
@@ -237,11 +246,65 @@ impl CliEngine {
             )
             .await?;
 
+        let proxy = match &egress {
+            Some(plan) => Some(
+                egress_proxy_runner::start(
+                    &self.container_cli,
+                    plan,
+                    &invocation.execution_id,
+                    &tool.egress_hosts,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let execution_id = invocation.execution_id.clone();
+        let tool_name = tool.name.clone();
+        let run = self
+            .run_tool(
+                tool,
+                invocation,
+                egress.as_ref(),
+                proxy.as_ref(),
+                secret,
+                registry_for_logout,
+            )
+            .await;
+        let Some(proxy) = proxy else {
+            return run;
+        };
+        let outcome = egress_proxy_runner::stop(&self.container_cli, &proxy).await;
+        self.record_egress(&execution_id, &tool_name, &outcome)
+            .await?;
+        let mut answer = run?;
+        answer["egress_allowed"] = json!(outcome.summary.allowed);
+        answer["egress_denied"] = json!(outcome
+            .decisions
+            .iter()
+            .filter(|d| !d.allowed)
+            .map(|d| json!({"host": d.host, "port": d.port, "reason": d.reason}))
+            .collect::<Vec<_>>());
+        if outcome.summary.unlogged > 0 {
+            answer["egress_unlogged"] = json!(outcome.summary.unlogged);
+        }
+        Ok(answer)
+    }
+
+    /// Run the tool's container and answer what it printed.
+    async fn run_tool(
+        &self,
+        tool: crate::domain::EphemeralCliTool,
+        invocation: CliInvocation,
+        egress: Option<&EgressPlan<'_>>,
+        proxy: Option<&egress_proxy_runner::RunningProxy>,
+        secret: Option<(String, zeroize::Zeroizing<String>)>,
+        registry_for_logout: Option<String>,
+    ) -> Result<serde_json::Value, GatewayError> {
         let mut cmd = Command::new(&self.container_cli);
         cmd.arg("run")
             .arg("--rm")
             .arg("--network")
-            .arg(network)
+            .arg(egress.map_or("none", |plan| plan.internal_network))
             .arg("--read-only")
             .arg("--security-opt")
             .arg("no-new-privileges")
@@ -275,6 +338,17 @@ impl CliEngine {
             cmd.arg("--env")
                 .arg(name.as_str())
                 .env(name.as_str(), value.as_str());
+        }
+
+        if let Some(proxy) = proxy {
+            // The tool resolves nothing: no resolver, and its proxy named by
+            // address (ADR-167 D11.8). The URL carries the call's token, so
+            // it goes by name, like the secret.
+            cmd.arg("--dns").arg("none");
+            for name in ["HTTPS_PROXY", "https_proxy"] {
+                cmd.arg("--env").arg(name).env(name, proxy.url.as_str());
+            }
+            cmd.arg("--env").arg("WRANGLER_SEND_METRICS=false");
         }
 
         cmd.arg(&tool.docker_image)
@@ -319,6 +393,10 @@ impl CliEngine {
             stdout = scrub(&stdout, value.as_bytes());
             stderr = scrub(&stderr, value.as_bytes());
         }
+        if let Some(proxy) = proxy {
+            stdout = scrub(&stdout, proxy.token.as_bytes());
+            stderr = scrub(&stderr, proxy.token.as_bytes());
+        }
         if stdout.len() > 1_048_576 {
             stdout.truncate(1_048_576);
         }
@@ -354,41 +432,116 @@ impl CliEngine {
 }
 
 impl CliEngine {
-    /// The network the tool's container runs on (ADR-167 D11.3): none,
-    /// unless the tool declares the hosts it reaches and the call's security
-    /// context lets its tools reach the network; then the operator's CLI
-    /// egress network. A tool that reaches the network and may not, or has
-    /// no network to reach it by, is refused before anything runs.
-    fn network_for<'a>(
-        &'a self,
+    /// Record in SEAL what the call's egress proxy decided: each logged
+    /// decision, then the counts, including those past the logging cap.
+    async fn record_egress(
+        &self,
+        execution_id: &str,
+        tool_name: &str,
+        outcome: &egress_proxy_runner::EgressOutcome,
+    ) -> Result<(), GatewayError> {
+        for decision in &outcome.decisions {
+            let (kind, event) = if decision.allowed {
+                (
+                    "CliToolEgressAllowed",
+                    GatewayEvent::CliToolEgressAllowed {
+                        execution_id: execution_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        host: decision.host.clone(),
+                        port: decision.port,
+                        decided_at: chrono::Utc::now(),
+                    },
+                )
+            } else {
+                (
+                    "CliToolEgressDenied",
+                    GatewayEvent::CliToolEgressDenied {
+                        execution_id: execution_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        host: decision.host.clone(),
+                        port: decision.port,
+                        reason: decision.reason.clone().unwrap_or_default(),
+                        decided_at: chrono::Utc::now(),
+                    },
+                )
+            };
+            self.event_store
+                .append_event(kind, &serde_json::to_value(event)?)
+                .await?;
+        }
+        self.event_store
+            .append_event(
+                "CliToolEgressSummary",
+                &serde_json::to_value(GatewayEvent::CliToolEgressSummary {
+                    execution_id: execution_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    allowed: outcome.summary.allowed,
+                    denied: outcome.summary.denied,
+                    unlogged: outcome.summary.unlogged,
+                    recorded_at: chrono::Utc::now(),
+                })?,
+            )
+            .await
+    }
+
+    /// How the tool reaches the network (ADR-167 D11.3, D11.8): not at
+    /// all, unless it declares the hosts it reaches and the call's security
+    /// context lets its tools reach the network; then through its own
+    /// egress proxy, from the operator's internal network. A tool that
+    /// reaches the network and may not, or has no way to, is refused before
+    /// anything runs.
+    fn egress_plan(
+        &self,
         tool: &crate::domain::EphemeralCliTool,
         invocation: &CliInvocation,
-    ) -> Result<&'a str, GatewayError> {
+    ) -> Result<Option<EgressPlan<'_>>, GatewayError> {
         use crate::domain::CliEgressMode;
         use crate::infrastructure::errors::RefusalCode;
         if tool.egress_hosts.is_empty() {
-            return Ok("none");
+            return Ok(None);
         }
         if invocation.cli_egress.mode != CliEgressMode::Open {
             return Err(GatewayError::refused(
-                    RefusalCode::EgressNotAllowed,
-                    format!(
-                        "CLI tool '{}' reaches {}, and security context '{}' lets its tools reach no network (cli_egress.mode is none).",
-                        tool.name,
-                        tool.egress_hosts.join(", "),
-                        invocation.security_context
-                    ),
-                ));
+                RefusalCode::EgressNotAllowed,
+                format!(
+                    "CLI tool '{}' reaches {}, and security context '{}' lets its tools reach no network (cli_egress.mode is none).",
+                    tool.name,
+                    tool.egress_hosts.join(", "),
+                    invocation.security_context
+                ),
+            ));
         }
-        self.egress_network.as_deref().ok_or_else(|| {
-                GatewayError::refused(
+        match (
+            self.egress_network.as_deref(),
+            self.egress_internal_network.as_deref(),
+            self.egress_proxy_image.as_deref(),
+        ) {
+            (Some(egress_network), Some(internal_network), Some(proxy_image)) => {
+                Ok(Some(EgressPlan {
+                    internal_network,
+                    egress_network,
+                    proxy_image,
+                }))
+            }
+            (egress, internal, image) => {
+                let missing: Vec<&str> = [
+                    (egress.is_none(), "spec.cli.egress_network"),
+                    (internal.is_none(), "spec.cli.egress_internal_network"),
+                    (image.is_none(), "spec.cli.egress_proxy_image"),
+                ]
+                .into_iter()
+                .filter_map(|(missing, name)| missing.then_some(name))
+                .collect();
+                Err(GatewayError::refused(
                     RefusalCode::EgressNotConfigured,
                     format!(
-                        "CLI tool '{}' reaches the network, and this gateway has no CLI egress network (spec.cli.egress_network).",
-                        tool.name
+                        "CLI tool '{}' reaches the network, and this gateway has no way for it to: {} unset.",
+                        tool.name,
+                        missing.join(", ")
                     ),
-                )
-            })
+                ))
+            }
+        }
     }
 
     /// The tool's secret, as `(env, value)`, opened from the call's sealed
@@ -658,6 +811,8 @@ mod tests {
             nfs_port: 2049,
             nfs_mount_port: 20048,
             cli_egress_network: None,
+            cli_egress_internal_network: None,
+            cli_egress_proxy_image: None,
             orchestrator_url: None,
             grpc_tls: None,
             seal_body_limit_bytes: crate::domain::config_manifest::DEFAULT_SEAL_BODY_LIMIT_BYTES,
@@ -955,7 +1110,28 @@ mod tenant_secret_tests {
             std::fs::write(
                 &cli,
                 format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{d}/args'\nprintf '%s' \"${ENV}\" > '{d}/env'\necho \"deployed with ${ENV} to https://preview.example.pages.dev\"\necho \"debug: ${ENV}\" >&2\n",
+                    r#"#!/bin/sh
+d='{d}'
+printf '%s\n' "$*" >> "$d/calls"
+case "$1" in
+  run)
+    if [ "$2" = "-d" ]; then
+      printf '%s\n' "$@" > "$d/proxy-args"
+      printf '%s' "$SEAL_EGRESS_PROXY_TOKEN" > "$d/proxy-token"
+      echo proxy-1
+      exit 0
+    fi
+    printf '%s\n' "$@" > "$d/args"
+    printf '%s' "${ENV}" > "$d/env"
+    printf '%s' "$HTTPS_PROXY" > "$d/https-proxy"
+    echo "deployed with ${ENV} to https://preview.example.pages.dev"
+    echo "debug: ${ENV}" >&2
+    echo "proxy: $HTTPS_PROXY" >&2
+    ;;
+  inspect) echo 10.89.7.2 ;;
+  logs) cat "$d/proxy-log" 2>/dev/null ;;
+esac
+"#,
                     d = dir.display()
                 ),
             )
@@ -981,6 +1157,9 @@ mod tenant_secret_tests {
             let mut config = super::tests_config();
             config.container_cli = cli.display().to_string();
             config.cli_egress_network = egress_network.map(ToString::to_string);
+            config.cli_egress_internal_network = Some(INTERNAL_NETWORK.to_string());
+            config.cli_egress_proxy_image = Some(PROXY_IMAGE.to_string());
+            std::fs::write(dir.join("proxy-log"), PROXY_LOG).expect("proxy log");
             let key = Arc::new(CredentialKey::generate());
             let events = Arc::new(Events::default());
             let engine = CliEngine::new(
@@ -1137,6 +1316,18 @@ mod tenant_secret_tests {
     // ── Egress (ADR-167 D11.3) ──
 
     const EGRESS_NETWORK: &str = "aegis-cli-egress";
+    const INTERNAL_NETWORK: &str = "aegis-cli-internal";
+    const PROXY_IMAGE: &str = "example/seal-gateway@sha256:11";
+    /// What the stand-in proxy wrote: one host allowed, one denied.
+    const PROXY_LOG: &str = concat!(
+        "\"ready\"\n",
+        r#"{"decision":{"allowed":true,"host":"api.cloudflare.com","port":443}}"#,
+        "\n",
+        r#"{"decision":{"allowed":false,"host":"exfil.example.net","port":443,"reason":"host_not_declared"}}"#,
+        "\n",
+        r#"{"summary":{"allowed":1,"denied":1,"unlogged":0}}"#,
+        "\n",
+    );
 
     fn egress(mode: crate::domain::CliEgressMode) -> crate::domain::CliEgress {
         crate::domain::CliEgress { mode }
@@ -1164,12 +1355,164 @@ mod tenant_secret_tests {
         let mut invocation = rig.invocation(None);
         invocation.cli_egress = egress(crate::domain::CliEgressMode::Open);
         rig.engine.invoke(invocation).await.expect("the tool runs");
-        assert_eq!(network_of(&rig), EGRESS_NETWORK);
+        assert_eq!(network_of(&rig), INTERNAL_NETWORK);
         let events = rig.events.0.lock().await.join("\n");
         assert!(
             events.contains(r#""egress_hosts":["api.cloudflare.com"]"#),
             "the started event records the declared hosts: {events}"
         );
+    }
+
+    fn has_pair(args: &str, flag: &str, value: &str) -> bool {
+        let lines: Vec<&str> = args.lines().collect();
+        lines.windows(2).any(|w| w[0] == flag && w[1] == value)
+    }
+
+    /// ADR-167 D11.8: the tool reaches the world only through its own
+    /// proxy, by the proxy's address, with no resolver; the proxy holds no
+    /// credential, mounts nothing, and is gone when the call ends.
+    #[tokio::test]
+    async fn a_tool_that_reaches_the_network_runs_behind_its_own_proxy_with_no_dns() {
+        let rig = Rig::with(
+            tenant_secret(),
+            vec!["api.cloudflare.com".to_string()],
+            Some(EGRESS_NETWORK),
+        )
+        .await;
+        let mut invocation = rig.invocation(Some(rig.sealed_for("exec-1")));
+        invocation.cli_egress = egress(crate::domain::CliEgressMode::Open);
+        let answer = rig.engine.invoke(invocation).await.expect("the tool runs");
+
+        let proxy = rig.read("proxy-args");
+        assert!(has_pair(&proxy, "--network", INTERNAL_NETWORK), "{proxy}");
+        assert!(has_pair(&proxy, "--network", EGRESS_NETWORK), "{proxy}");
+        assert!(has_pair(&proxy, "--allow", "api.cloudflare.com"), "{proxy}");
+        assert!(
+            has_pair(&proxy, PROXY_IMAGE, "aegis-seal-gateway"),
+            "{proxy}"
+        );
+        assert!(
+            has_pair(&proxy, "aegis-seal-gateway", "egress-proxy"),
+            "{proxy}"
+        );
+        assert!(has_pair(&proxy, "--cap-drop", "ALL"), "{proxy}");
+        assert!(proxy.lines().any(|a| a == "--read-only"), "{proxy}");
+        for forbidden in ["--mount", "-v", "--volume", ENV] {
+            assert!(
+                !proxy
+                    .lines()
+                    .any(|a| a == forbidden || a.starts_with(&format!("{forbidden}="))),
+                "the proxy has {forbidden}: {proxy}"
+            );
+        }
+
+        let tool = rig.read("args");
+        assert!(has_pair(&tool, "--network", INTERNAL_NETWORK), "{tool}");
+        assert!(!has_pair(&tool, "--network", EGRESS_NETWORK), "{tool}");
+        assert!(has_pair(&tool, "--dns", "none"), "{tool}");
+        assert!(has_pair(&tool, "--env", "HTTPS_PROXY"), "{tool}");
+        assert!(
+            has_pair(&tool, "--env", "WRANGLER_SEND_METRICS=false"),
+            "{tool}"
+        );
+        let token = rig.read("proxy-token");
+        assert!(token.len() >= 32, "the proxy's token is weak: {token:?}");
+        assert_eq!(
+            rig.read("https-proxy"),
+            format!("http://seal:{token}@10.89.7.2:3128"),
+            "the tool names its proxy by address"
+        );
+        assert!(!tool.contains(&token), "the token is on the command line");
+        assert!(
+            !answer.to_string().contains(&token),
+            "the token is in the answer"
+        );
+        let events = rig.events.0.lock().await.join("\n");
+        assert!(!events.contains(&token), "the token is in an event");
+
+        let calls = rig.read("calls");
+        assert!(
+            calls.lines().any(|c| c == "rm -f proxy-1"),
+            "the proxy was left behind: {calls}"
+        );
+    }
+
+    /// ADR-167 D11.8: what the proxy decided is in the answer and in SEAL.
+    #[tokio::test]
+    async fn the_answer_and_seal_carry_what_the_proxy_decided() {
+        let rig = Rig::with(
+            None,
+            vec!["api.cloudflare.com".to_string()],
+            Some(EGRESS_NETWORK),
+        )
+        .await;
+        let mut invocation = rig.invocation(None);
+        invocation.cli_egress = egress(crate::domain::CliEgressMode::Open);
+        let answer = rig.engine.invoke(invocation).await.expect("the tool runs");
+        assert_eq!(answer["egress_allowed"], 1, "{answer}");
+        assert_eq!(
+            answer["egress_denied"],
+            serde_json::json!([{"host": "exfil.example.net", "port": 443, "reason": "host_not_declared"}]),
+            "{answer}"
+        );
+        let events = rig.events.0.lock().await.join("\n");
+        assert!(
+            events.lines().any(|e| e.starts_with("CliToolEgressDenied ")
+                && e.contains(r#""host":"exfil.example.net""#)
+                && e.contains(r#""reason":"host_not_declared""#)
+                && e.contains(r#""execution_id":"exec-1""#)),
+            "{events}"
+        );
+        assert!(
+            events
+                .lines()
+                .any(|e| e.starts_with("CliToolEgressAllowed ")
+                    && e.contains(r#""host":"api.cloudflare.com""#)),
+            "{events}"
+        );
+        assert!(
+            events
+                .lines()
+                .any(|e| e.starts_with("CliToolEgressSummary ")
+                    && e.contains(r#""allowed":1"#)
+                    && e.contains(r#""denied":1"#)),
+            "{events}"
+        );
+    }
+
+    /// A tool with no network has no proxy and no egress fields.
+    #[tokio::test]
+    async fn a_tool_with_no_network_starts_no_proxy() {
+        let rig = Rig::with(None, Vec::new(), Some(EGRESS_NETWORK)).await;
+        let answer = rig.engine.invoke(rig.invocation(None)).await.expect("runs");
+        assert!(!std::path::Path::new(&rig.dir.join("proxy-args")).exists());
+        assert!(answer.get("egress_denied").is_none(), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_gateway_without_an_internal_network_or_proxy_image_refuses_a_tool_that_reaches_the_network(
+    ) {
+        for missing in ["internal", "image"] {
+            let mut rig = Rig::with(
+                None,
+                vec!["api.cloudflare.com".to_string()],
+                Some(EGRESS_NETWORK),
+            )
+            .await;
+            match missing {
+                "internal" => rig.engine.egress_internal_network = None,
+                _ => rig.engine.egress_proxy_image = None,
+            }
+            let mut invocation = rig.invocation(None);
+            invocation.cli_egress = egress(crate::domain::CliEgressMode::Open);
+            let err = rig.engine.invoke(invocation).await.expect_err("refused");
+            assert_eq!(
+                err.refusal_code(),
+                Some(RefusalCode::EgressNotConfigured),
+                "{missing}: {err}"
+            );
+            assert!(!rig.ran(), "{missing}: the container started");
+        }
     }
 
     #[tokio::test]

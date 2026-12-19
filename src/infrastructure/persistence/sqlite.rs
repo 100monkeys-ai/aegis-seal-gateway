@@ -9,6 +9,7 @@ use crate::domain::{
     ToolWorkflow, ToolWorkflowRepository, ToolWorkflowSummary, WorkflowId,
 };
 use crate::infrastructure::errors::GatewayError;
+use crate::infrastructure::persistence::EventStore;
 
 #[derive(Clone)]
 pub struct SqliteStore {
@@ -24,7 +25,11 @@ impl SqliteStore {
         Ok(Self { pool })
     }
 
-    pub async fn append_event(
+}
+
+#[async_trait]
+impl EventStore for SqliteStore {
+    async fn append_event(
         &self,
         event_type: &str,
         payload: &serde_json::Value,

@@ -12,6 +12,9 @@ use crate::infrastructure::auth::TenantContext;
 use crate::infrastructure::errors::{classify_seal_error, GatewayError, SealErrorResponse};
 use crate::infrastructure::openapi::parse_operations;
 use crate::presentation::state::AppState;
+use crate::presentation::tenant_scope::{
+    change, claim, ensure_workflow_spec, reach, read, session_reach, Reach,
+};
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct RegisterSpecRequest {
@@ -46,7 +49,10 @@ pub async fn register_spec(
             .specs
             .find_by_source_url(source_url)
             .await
-            .map_err(error_response)?;
+            .map_err(error_response)?
+            .filter(|spec| {
+                reach(tenant.tenant_id.as_deref(), spec.tenant_id.as_deref()) != Reach::None
+            });
         if let Some(spec) = existing {
             return Ok(Json(
                 json!({"id": spec.id.0.to_string(), "deduplicated": true}),
@@ -132,27 +138,26 @@ pub async fn list_specs(
     params(("id" = String, Path, description = "API spec UUID")),
     responses(
         (status = 200, description = "API spec details"),
-        (status = 404, description = "Not found"),
+        (status = 404, description = "Not found, or another tenant's"),
         (status = 401, description = "Unauthorized"),
     ),
     security(("bearer_jwt" = [])),
 )]
 pub async fn get_spec(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let parsed = parse_api_spec_id(&id).map_err(error_response)?;
-    let spec = state
+    let found = state
         .specs
         .find_by_id(parsed)
         .await
         .map_err(error_response)?;
-    match spec {
-        Some(s) => Ok(Json(json!(s))),
-        None => Err(error_response(GatewayError::NotFound(
-            "spec not found".to_string(),
-        ))),
-    }
+    let caller = tenant.tenant_id.as_deref();
+    let spec =
+        read(found, |s| reach(caller, s.tenant_id.as_deref()), "spec").map_err(error_response)?;
+    Ok(Json(json!(spec)))
 }
 
 #[utoipa::path(
@@ -162,15 +167,25 @@ pub async fn get_spec(
     params(("id" = String, Path, description = "API spec UUID")),
     responses(
         (status = 200, description = "Deleted"),
+        (status = 403, description = "A global spec, to a tenant's operator"),
+        (status = 404, description = "Not found, or another tenant's"),
         (status = 401, description = "Unauthorized"),
     ),
     security(("bearer_jwt" = [])),
 )]
 pub async fn delete_spec(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let parsed = parse_api_spec_id(&id).map_err(error_response)?;
+    let found = state
+        .specs
+        .find_by_id(parsed)
+        .await
+        .map_err(error_response)?;
+    let caller = tenant.tenant_id.as_deref();
+    change(found, |s| reach(caller, s.tenant_id.as_deref()), "spec").map_err(error_response)?;
     state.specs.delete(parsed).await.map_err(error_response)?;
     Ok(Json(json!({"deleted": true})))
 }
@@ -202,7 +217,9 @@ pub async fn register_workflow(
     Json(req): Json<RegisterWorkflowRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let api_spec_id = parse_api_spec_id(&req.api_spec_id).map_err(error_response)?;
-    validate_workflow_steps_against_spec(&state, api_spec_id, &req.steps).await?;
+    ensure_workflow_spec(&state, tenant.tenant_id.as_deref(), api_spec_id, &req.steps)
+        .await
+        .map_err(error_response)?;
     let mut workflow = ToolWorkflow::new(
         req.name,
         req.description,
@@ -267,27 +284,26 @@ pub async fn list_workflows(
     params(("id" = String, Path, description = "Workflow UUID")),
     responses(
         (status = 200, description = "Workflow details"),
-        (status = 404, description = "Not found"),
+        (status = 404, description = "Not found, or another tenant's"),
         (status = 401, description = "Unauthorized"),
     ),
     security(("bearer_jwt" = [])),
 )]
 pub async fn get_workflow(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let parsed = parse_workflow_id(&id).map_err(error_response)?;
-    let wf = state
+    let found = state
         .invocation_service
         .find_workflow_by_id(parsed)
         .await
         .map_err(error_response)?;
-    match wf {
-        Some(v) => Ok(Json(json!(v))),
-        None => Err(error_response(GatewayError::NotFound(
-            "workflow not found".to_string(),
-        ))),
-    }
+    let caller = tenant.tenant_id.as_deref();
+    let workflow = read(found, |w| reach(caller, w.tenant_id.as_deref()), "workflow")
+        .map_err(error_response)?;
+    Ok(Json(json!(workflow)))
 }
 
 #[utoipa::path(
@@ -297,15 +313,25 @@ pub async fn get_workflow(
     params(("id" = String, Path, description = "Workflow UUID")),
     responses(
         (status = 200, description = "Deleted"),
+        (status = 403, description = "A global workflow, to a tenant's operator"),
+        (status = 404, description = "Not found, or another tenant's"),
         (status = 401, description = "Unauthorized"),
     ),
     security(("bearer_jwt" = [])),
 )]
 pub async fn delete_workflow(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let parsed = parse_workflow_id(&id).map_err(error_response)?;
+    let found = state
+        .workflows
+        .find_by_id(parsed)
+        .await
+        .map_err(error_response)?;
+    let caller = tenant.tenant_id.as_deref();
+    change(found, |w| reach(caller, w.tenant_id.as_deref()), "workflow").map_err(error_response)?;
     state
         .workflows
         .delete(parsed)
@@ -333,6 +359,8 @@ pub struct RegisterCliToolRequest {
     responses(
         (status = 200, description = "CLI tool registered"),
         (status = 400, description = "Validation error"),
+        (status = 403, description = "The name is a global tool's, to a tenant's operator"),
+        (status = 409, description = "Another tenant holds the name"),
         (status = 401, description = "Unauthorized"),
     ),
     security(("bearer_jwt" = [])),
@@ -353,6 +381,18 @@ pub async fn register_cli_tool(
         tenant_id: tenant.tenant_id.clone(),
     };
     tool.validate().map_err(error_response)?;
+    let existing = state
+        .cli_tools
+        .find_by_name(&tool.name)
+        .await
+        .map_err(error_response)?;
+    let caller = tenant.tenant_id.as_deref();
+    claim(
+        existing.as_ref(),
+        |t| reach(caller, t.tenant_id.as_deref()),
+        "cli tool",
+    )
+    .map_err(error_response)?;
     let event_name = tool.name.clone();
     let event_image = tool.docker_image.clone();
     state.cli_tools.save(tool).await.map_err(error_response)?;
@@ -401,14 +441,24 @@ pub async fn list_cli_tools(
     params(("name" = String, Path, description = "CLI tool name")),
     responses(
         (status = 200, description = "Deleted"),
+        (status = 403, description = "A global tool, to a tenant's operator"),
+        (status = 404, description = "Not found, or another tenant's"),
         (status = 401, description = "Unauthorized"),
     ),
     security(("bearer_jwt" = [])),
 )]
 pub async fn delete_cli_tool(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let found = state
+        .cli_tools
+        .find_by_name(&name)
+        .await
+        .map_err(error_response)?;
+    let caller = tenant.tenant_id.as_deref();
+    change(found, |t| reach(caller, t.tenant_id.as_deref()), "cli tool").map_err(error_response)?;
     state
         .cli_tools
         .delete(&name)
@@ -522,6 +572,8 @@ pub struct UpsertSealSessionRequest {
     responses(
         (status = 200, description = "Session saved"),
         (status = 400, description = "Validation error"),
+        (status = 403, description = "A global session, to a tenant's operator"),
+        (status = 409, description = "Another tenant holds the execution id"),
         (status = 401, description = "Unauthorized"),
     ),
     security(("bearer_jwt" = [])),
@@ -531,6 +583,24 @@ pub async fn upsert_seal_session(
     Extension(tenant): Extension<TenantContext>,
     Json(req): Json<UpsertSealSessionRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let existing = state
+        .seal_sessions
+        .find_by_execution_id(&req.execution_id)
+        .await
+        .map_err(error_response)?;
+    let caller = tenant.tenant_id.as_deref();
+    claim(
+        existing.as_ref(),
+        |s| session_reach(caller, s.tenant_id.as_deref()),
+        "session",
+    )
+    .map_err(error_response)?;
+    // A session keeps its owner: the system operator refreshing a tenant's
+    // session does not make it global.
+    let owner = match existing {
+        Some(session) => session.tenant_id,
+        None => tenant.tenant_id.clone(),
+    };
     state
         .seal_sessions
         .save(SealSessionRecord {
@@ -560,7 +630,7 @@ pub async fn upsert_seal_session(
                 .allowed_tool_patterns
                 .filter(|patterns| !patterns.is_empty())
                 .unwrap_or_else(|| vec!["*".to_string()]),
-            tenant_id: tenant.tenant_id.clone(),
+            tenant_id: owner,
         })
         .await
         .map_err(error_response)?;
@@ -688,6 +758,8 @@ pub struct UpsertSecurityContextRequest {
     responses(
         (status = 200, description = "Security context saved"),
         (status = 400, description = "Validation error"),
+        (status = 403, description = "The name is a global context's, to a tenant's operator"),
+        (status = 409, description = "Another tenant holds the name"),
         (status = 401, description = "Unauthorized"),
     ),
     security(("bearer_jwt" = [])),
@@ -702,6 +774,18 @@ pub async fn upsert_security_context(
             "security context name cannot be empty".to_string(),
         )));
     }
+    let existing = state
+        .security_contexts
+        .find_by_name(&req.name)
+        .await
+        .map_err(error_response)?;
+    let caller = tenant.tenant_id.as_deref();
+    claim(
+        existing.as_ref(),
+        |c| reach(caller, c.tenant_id.as_deref()),
+        "security context",
+    )
+    .map_err(error_response)?;
     state
         .security_contexts
         .save(SecurityContext {
@@ -745,54 +829,29 @@ pub async fn list_security_contexts(
     params(("name" = String, Path, description = "Security context name")),
     responses(
         (status = 200, description = "Security context details"),
-        (status = 404, description = "Not found"),
+        (status = 404, description = "Not found, or another tenant's"),
         (status = 401, description = "Unauthorized"),
     ),
     security(("bearer_jwt" = [])),
 )]
 pub async fn get_security_context(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let context = state
+    let found = state
         .security_contexts
         .find_by_name(&name)
         .await
         .map_err(error_response)?;
-    match context {
-        Some(value) => Ok(Json(json!(value))),
-        None => Err(error_response(GatewayError::NotFound(
-            "security context not found".to_string(),
-        ))),
-    }
-}
-
-async fn validate_workflow_steps_against_spec(
-    state: &AppState,
-    api_spec_id: ApiSpecId,
-    steps: &[crate::domain::WorkflowStep],
-) -> Result<(), (StatusCode, Json<Value>)> {
-    let spec = state
-        .specs
-        .find_by_id(api_spec_id)
-        .await
-        .map_err(error_response)?
-        .ok_or_else(|| {
-            error_response(GatewayError::Validation(
-                "api_spec_id does not reference a registered ApiSpec".to_string(),
-            ))
-        })?;
-
-    for step in steps {
-        if !spec.operations.contains_key(&step.operation_id) {
-            return Err(error_response(GatewayError::Validation(format!(
-                "workflow step '{}' references unknown operation_id '{}'",
-                step.name, step.operation_id
-            ))));
-        }
-    }
-
-    Ok(())
+    let caller = tenant.tenant_id.as_deref();
+    let context = read(
+        found,
+        |c| reach(caller, c.tenant_id.as_deref()),
+        "security context",
+    )
+    .map_err(error_response)?;
+    Ok(Json(json!(context)))
 }
 
 fn parse_api_spec_id(input: &str) -> Result<ApiSpecId, GatewayError> {
@@ -816,6 +875,7 @@ pub fn error_response(err: GatewayError) -> (StatusCode, Json<Value>) {
             Json(json!({"error": "unauthorized"})),
         ),
         GatewayError::Forbidden => (StatusCode::FORBIDDEN, Json(json!({"error": "forbidden"}))),
+        GatewayError::Conflict(msg) => (StatusCode::CONFLICT, Json(json!({"error": msg}))),
         GatewayError::Seal(ref msg) => {
             let code = classify_seal_error(msg);
             let status = match code {

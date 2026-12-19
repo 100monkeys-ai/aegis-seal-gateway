@@ -437,10 +437,202 @@ async fn an_internal_invocation_does_not_reach_a_tenants_workflow() {
     let result = gw
         .state
         .invocation_service
-        .invoke_internal("exec-internal", "wf-a", json!({}), None)
+        .invoke_internal(
+            "exec-internal",
+            "wf-a",
+            json!({}),
+            None,
+            &crate::application::InternalCaller {
+                tenant: None,
+                verified_tenant: None,
+                identity_kind: crate::infrastructure::auth::IdentityKind::ServiceAccount,
+            },
+        )
         .await;
     assert!(
         matches!(result, Err(GatewayError::NotFound(_))),
         "the internal path reached tenant-a's workflow: {result:?}"
     );
+}
+
+/// An operator token as the orchestrator's service account holds it: it may
+/// act for the tenant a request names (ADR-100 delegation).
+fn grpc_request<T>(message: T, authorization: &str) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request
+        .metadata_mut()
+        .insert("authorization", authorization.parse().expect("metadata"));
+    request
+}
+
+/// An operator token held by a person, not a service account, bound to
+/// `tenant`: it acts for its own tenant only.
+fn consumer_bearer(tenant: &str) -> String {
+    let claims = json!({
+        "iss": TRUSTED_ISSUER,
+        "aud": ACCEPTED_AUDIENCE,
+        "exp": now() + 3600,
+        "iat": now(),
+        "sub": "person-user-id",
+        "preferred_username": "a-person",
+        "aegis_role": "aegis:operator",
+        "tenant_id": tenant,
+    });
+    format!("Bearer {}", sign_rs256(trusted_key(), &claims))
+}
+
+fn invoke_cli_request(tenant: &str) -> presentation::grpc::proto::InvokeCliRequest {
+    presentation::grpc::proto::InvokeCliRequest {
+        execution_id: "exec-grpc".to_string(),
+        tool_name: "tool-a".to_string(),
+        // Not an allowed subcommand: a call that reaches the tool is refused
+        // by its gate before anything runs.
+        subcommand: "not-allowed".to_string(),
+        tenant_id: tenant.to_string(),
+        ..Default::default()
+    }
+}
+
+fn invoke_workflow_request(tenant: &str) -> presentation::grpc::proto::InvokeWorkflowRequest {
+    presentation::grpc::proto::InvokeWorkflowRequest {
+        execution_id: "exec-grpc".to_string(),
+        workflow_name: "wf-a".to_string(),
+        input_json: "{}".to_string(),
+        tenant_id: tenant.to_string(),
+        ..Default::default()
+    }
+}
+
+fn is_not_found(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::NotFound || status.message().to_lowercase().contains("not found")
+}
+
+#[tokio::test]
+async fn a_grpc_cli_invocation_for_a_tenant_reaches_that_tenants_own_tool_only() {
+    use presentation::grpc::proto::gateway_invocation_service_server::GatewayInvocationService;
+    let gw = Gateway::new().await;
+    gw.ok(
+        Method::POST,
+        "/v1/cli-tools",
+        A,
+        Some(cli_tool_body("tool-a", "example/a:1")),
+    )
+    .await;
+    let service = presentation::grpc::GatewayGrpcService::new(gw.state.clone());
+
+    let own = service
+        .invoke_cli(grpc_request(
+            invoke_cli_request("tenant-a"),
+            &bearer(SYSTEM),
+        ))
+        .await
+        .expect_err("the gate refuses the subcommand");
+    assert!(
+        !is_not_found(&own),
+        "tenant-a's own CLI tool was not found over gRPC: {own:?}"
+    );
+
+    let other = service
+        .invoke_cli(grpc_request(
+            invoke_cli_request("tenant-b"),
+            &bearer(SYSTEM),
+        ))
+        .await
+        .expect_err("tenant-b holds no such tool");
+    assert!(
+        is_not_found(&other),
+        "tenant-b reached tenant-a's CLI tool over gRPC: {other:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_grpc_workflow_invocation_for_a_tenant_reaches_that_tenants_own_workflow_only() {
+    use presentation::grpc::proto::gateway_invocation_service_server::GatewayInvocationService;
+    let gw = Gateway::new().await;
+    let spec = gw
+        .ok(Method::POST, "/v1/specs", A, Some(spec_body("svc", "a")))
+        .await["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    gw.ok(
+        Method::POST,
+        "/v1/workflows",
+        A,
+        Some(workflow_body("wf-a", &spec, "a's")),
+    )
+    .await;
+    let service = presentation::grpc::GatewayGrpcService::new(gw.state.clone());
+
+    let own = service
+        .invoke_workflow(grpc_request(
+            invoke_workflow_request("tenant-a"),
+            &bearer(SYSTEM),
+        ))
+        .await;
+    if let Err(status) = &own {
+        assert!(
+            !is_not_found(status),
+            "tenant-a's own workflow was not found over gRPC: {status:?}"
+        );
+    }
+
+    let other = service
+        .invoke_workflow(grpc_request(
+            invoke_workflow_request("tenant-b"),
+            &bearer(SYSTEM),
+        ))
+        .await
+        .expect_err("tenant-b holds no such workflow");
+    assert!(
+        is_not_found(&other),
+        "tenant-b reached tenant-a's workflow over gRPC: {other:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_grpc_caller_bound_to_one_tenant_cannot_invoke_for_another() {
+    use presentation::grpc::proto::gateway_invocation_service_server::GatewayInvocationService;
+    let gw = Gateway::new().await;
+    gw.ok(
+        Method::POST,
+        "/v1/cli-tools",
+        A,
+        Some(cli_tool_body("tool-a", "example/a:1")),
+    )
+    .await;
+    let service = presentation::grpc::GatewayGrpcService::new(gw.state.clone());
+
+    let cli = service
+        .invoke_cli(grpc_request(
+            invoke_cli_request("tenant-a"),
+            &consumer_bearer("tenant-b"),
+        ))
+        .await
+        .expect_err("a tenant-b caller may not act for tenant-a");
+    assert_eq!(cli.code(), tonic::Code::PermissionDenied, "{cli:?}");
+
+    let workflow = service
+        .invoke_workflow(grpc_request(
+            invoke_workflow_request("tenant-a"),
+            &consumer_bearer("tenant-b"),
+        ))
+        .await
+        .expect_err("a tenant-b caller may not act for tenant-a");
+    assert_eq!(
+        workflow.code(),
+        tonic::Code::PermissionDenied,
+        "{workflow:?}"
+    );
+
+    // Naming no tenant, the caller acts for its own: tenant-a's tool stays
+    // out of reach.
+    let own = service
+        .invoke_cli(grpc_request(
+            invoke_cli_request(""),
+            &consumer_bearer("tenant-b"),
+        ))
+        .await
+        .expect_err("tenant-b holds no such tool");
+    assert!(is_not_found(&own), "{own:?}");
 }

@@ -33,6 +33,8 @@ pub struct GatewayConfig {
     /// The gRPC listener's TLS certificate and key, by path (AEGIS ADR-132
     /// H8); `None` serves plaintext.
     pub grpc_tls: Option<crate::domain::GatewayGrpcTlsConfig>,
+    /// The largest body a SEAL route reads, in bytes.
+    pub seal_body_limit_bytes: usize,
     /// Remote MCP servers registered as data (AEGIS ADR-132 G1).
     pub mcp_servers: Vec<crate::domain::RemoteMcpServer>,
 }
@@ -125,6 +127,7 @@ impl GatewayConfig {
                 .cli
                 .orchestrator_url
                 .filter(|value| !value.trim().is_empty()),
+            seal_body_limit_bytes: manifest.spec.network.seal_body_limit_bytes,
             grpc_tls: manifest.spec.network.grpc_tls,
             mcp_servers,
         })

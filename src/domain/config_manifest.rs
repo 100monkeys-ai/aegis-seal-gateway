@@ -62,6 +62,18 @@ pub struct GatewayNetworkConfig {
     /// carries a person's credential is refused there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grpc_tls: Option<GatewayGrpcTlsConfig>,
+    /// The largest body a SEAL route (`/v1/invoke`, `/v1/seal/invoke`)
+    /// reads, in bytes; a larger one is refused `413` before it is read
+    /// whole. Default 8 MiB.
+    #[serde(default = "default_seal_body_limit_bytes")]
+    pub seal_body_limit_bytes: usize,
+}
+
+/// 8 MiB: room for a tool call's arguments, never the gateway's memory.
+pub const DEFAULT_SEAL_BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+
+fn default_seal_body_limit_bytes() -> usize {
+    DEFAULT_SEAL_BODY_LIMIT_BYTES
 }
 
 /// PEM files, by path, for the gRPC listener's TLS identity.
@@ -169,6 +181,7 @@ impl Default for GatewayNetworkConfig {
             bind_addr: default_bind_addr(),
             grpc_bind_addr: default_grpc_bind_addr(),
             grpc_tls: None,
+            seal_body_limit_bytes: default_seal_body_limit_bytes(),
         }
     }
 }
@@ -338,6 +351,11 @@ impl SealGatewayConfigManifest {
                 self.spec.network.grpc_bind_addr = value;
             }
         }
+        if let Ok(value) = std::env::var("SEAL_GATEWAY_SEAL_BODY_LIMIT_BYTES") {
+            if let Ok(limit) = value.trim().parse::<usize>() {
+                self.spec.network.seal_body_limit_bytes = limit;
+            }
+        }
         if let Ok(value) = std::env::var("SEAL_GATEWAY_DB") {
             if !value.trim().is_empty() {
                 self.spec.database.url = value;
@@ -453,6 +471,9 @@ impl SealGatewayConfigManifest {
         }
         if self.spec.network.grpc_bind_addr.trim().is_empty() {
             anyhow::bail!("spec.network.grpc_bind_addr cannot be empty");
+        }
+        if self.spec.network.seal_body_limit_bytes == 0 {
+            anyhow::bail!("spec.network.seal_body_limit_bytes must be greater than 0");
         }
         if self.spec.database.url.trim().is_empty() {
             anyhow::bail!("spec.database.url cannot be empty");

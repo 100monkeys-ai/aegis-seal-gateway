@@ -636,7 +636,7 @@ mod operator_plane_tests {
     fn declared_rpcs() -> Vec<String> {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let candidates = [
-            manifest.join("../aegis-proto/proto/seal_gateway.proto"),
+            manifest.join("vendor/aegis-proto/proto/seal_gateway.proto"),
             manifest.join("proto-vendor/aegis/seal_gateway.proto"),
         ];
         let proto = candidates

@@ -60,9 +60,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2.5"
 uuid = { version = "1.15", features = ["v4", "serde"] }
-# Sibling checkout, pinned by commit in each workflow's aegis-proto checkout.
+# aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3).
 # Do not publish a version for this.
-aegis_orchestrator_proto = { version = "1.2.0-beta", path = "../aegis-proto", package = "aegis-orchestrator-proto" }
+aegis_orchestrator_proto = { version = "1.2.0-beta", path = "vendor/aegis-proto", package = "aegis-orchestrator-proto" }
 tonic = { version = "0.14", features = ["transport", "tls-ring"] }
 prost = "0.14"
 prost-types = "0.14"

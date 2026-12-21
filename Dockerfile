@@ -9,7 +9,6 @@
 FROM ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS builder
 WORKDIR /workspace
 COPY aegis-seal-gateway/ ./aegis-seal-gateway/
-COPY aegis-proto/ ./aegis-proto/
 WORKDIR /workspace/aegis-seal-gateway
 # The commit the image is built from, named by aegis_gateway_build_info;
 # docker-publish passes it. Empty for a local build, which reads "unknown".

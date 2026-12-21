@@ -9,15 +9,20 @@ fn main() {
     let manifest_path = std::path::Path::new(&manifest_dir);
     let vendored_dir = manifest_path.join("proto-vendor").join("aegis");
     let vendored_proto = vendored_dir.join("seal_gateway.proto");
-    let sibling_dir = manifest_path.join("..").join("aegis-proto").join("proto");
-    let sibling_proto = sibling_dir.join("seal_gateway.proto");
+    // aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3);
+    // a packaged crate carries only proto-vendor/aegis.
+    let submodule_dir = manifest_path
+        .join("vendor")
+        .join("aegis-proto")
+        .join("proto");
+    let submodule_proto = submodule_dir.join("seal_gateway.proto");
 
-    let (proto_dir, proto_file) = if sibling_proto.exists() {
-        (sibling_dir, sibling_proto)
+    let (proto_dir, proto_file) = if submodule_proto.exists() {
+        (submodule_dir, submodule_proto)
     } else if vendored_proto.exists() {
         (vendored_dir, vendored_proto)
     } else {
-        panic!("seal_gateway.proto not found in proto-vendor/aegis or ../aegis-proto/proto");
+        panic!("seal_gateway.proto not found in vendor/aegis-proto/proto or proto-vendor/aegis");
     };
 
     let proto_text = std::fs::read_to_string(&proto_file).expect("read seal_gateway.proto");
@@ -30,7 +35,7 @@ fn main() {
     {
         panic!(
             "seal_gateway.proto at {} does not carry the ADR-158 server_url and ADR-167 sealed_credential and \
-             security_context contracts; check out aegis-proto c0bcf3e7efb3eae74f501cc6243bf985662d0755 or later",
+             security_context contracts; vendor/aegis-proto must be repos/aegis-proto at cut migrate-1-aegis-proto or later",
             proto_file.display()
         );
     }

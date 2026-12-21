@@ -35,18 +35,14 @@ jobs:
       run:
         working-directory: aegis-seal-gateway
     steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
       - name: Checkout gateway
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: aegis-seal-gateway
+          submodules: true
 
-      - name: Checkout proto repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: 100monkeys-ai/aegis-proto
-          # ToolSummary.tenant_secret (ADR-167 D11.2) and ResolvedSecurityPolicy (ADR-168 C7.1), on main (aegis-proto PR 45).
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
-          path: aegis-proto
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master @ 2026-09-12; toolchain pinned by rust-toolchain.toml and the input below
@@ -59,7 +55,7 @@ jobs:
       - name: Prepare proto files for docs build
         run: |
           mkdir -p proto-vendor/aegis
-          cp ../aegis-proto/proto/seal_gateway.proto proto-vendor/aegis/seal_gateway.proto
+          cp vendor/aegis-proto/proto/seal_gateway.proto proto-vendor/aegis/seal_gateway.proto
 
       - name: Build documentation
         run: |

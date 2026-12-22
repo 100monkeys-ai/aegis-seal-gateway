@@ -142,6 +142,13 @@ pub struct GatewayAuthConfig {
     /// Defaults to "aegis_role" if absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_role_claim: Option<String>,
+    /// The operator clients, by their token's `azp`, whose service account
+    /// may act for the tenant a request names (ADR-100 delegation). Any
+    /// other service account acts for its own tenant only (aegis-architecture
+    /// ITEM-56, until ADR-167 D3's act token replaces the plain tenant field).
+    /// Default: the orchestrator's client, `aegis-orchestrator`.
+    #[serde(default = "default_operator_delegating_clients")]
+    pub operator_delegating_clients: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +251,7 @@ impl Default for GatewayAuthConfig {
             seal_jwt_jwks_uri: String::new(),
             seal_jwt_jwks_issuer: String::new(),
             operator_role_claim: None,
+            operator_delegating_clients: default_operator_delegating_clients(),
         }
     }
 }
@@ -589,6 +597,9 @@ fn default_database_url() -> String {
 }
 fn default_jwks_cache_ttl_secs() -> u64 {
     300
+}
+fn default_operator_delegating_clients() -> Vec<String> {
+    vec!["aegis-orchestrator".to_string()]
 }
 fn default_openbao_kv_mount() -> String {
     "secret".to_string()

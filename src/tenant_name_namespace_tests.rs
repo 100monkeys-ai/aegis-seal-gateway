@@ -638,6 +638,80 @@ async fn a_grpc_caller_bound_to_one_tenant_cannot_invoke_for_another() {
     assert!(is_not_found(&own), "{own:?}");
 }
 
+/// An operator token a service account other than the orchestrator's holds:
+/// a client-credentials token of the realm's client `client`, bound to
+/// `tenant` when one is given.
+fn other_service_account_bearer(client: &str, tenant: Option<&str>) -> String {
+    let mut claims = json!({
+        "iss": TRUSTED_ISSUER,
+        "aud": ACCEPTED_AUDIENCE,
+        "exp": now() + 3600,
+        "iat": now(),
+        "sub": "another-service-account-user-id",
+        "azp": client,
+        "preferred_username": format!("service-account-{client}"),
+        "aegis_role": "aegis:operator",
+    });
+    if let Some(tenant) = tenant {
+        claims["tenant_id"] = json!(tenant);
+    }
+    format!("Bearer {}", sign_rs256(trusted_key(), &claims))
+}
+
+/// Only the orchestrator's client may act for the tenant a request names
+/// (aegis-architecture ITEM-56, the interim before ADR-167 D3's act token):
+/// any other service account the realm issues acts for its own tenant only,
+/// whether its token names a tenant or none.
+#[tokio::test]
+async fn a_service_account_other_than_the_orchestrators_cannot_invoke_for_another_tenant() {
+    use presentation::grpc::proto::gateway_invocation_service_server::GatewayInvocationService;
+    let gw = Gateway::new().await;
+    gw.ok(
+        Method::POST,
+        "/v1/cli-tools",
+        A,
+        Some(cli_tool_body("tool-a", "example/a:1")),
+    )
+    .await;
+    let service = presentation::grpc::GatewayGrpcService::new(gw.state.clone());
+
+    for own_tenant in [SYSTEM, B] {
+        let token = other_service_account_bearer("some-other-client", own_tenant);
+        let cli = service
+            .invoke_cli(grpc_request(invoke_cli_request("tenant-a"), &token))
+            .await
+            .expect_err("another service account may not act for tenant-a");
+        assert_eq!(
+            cli.code(),
+            tonic::Code::PermissionDenied,
+            "a service account of tenant {own_tenant:?} invoked tenant-a's CLI tool: {cli:?}"
+        );
+
+        let workflow = service
+            .invoke_workflow(grpc_request(invoke_workflow_request("tenant-a"), &token))
+            .await
+            .expect_err("another service account may not act for tenant-a");
+        assert_eq!(
+            workflow.code(),
+            tonic::Code::PermissionDenied,
+            "a service account of tenant {own_tenant:?} invoked as tenant-a: {workflow:?}"
+        );
+    }
+
+    // The orchestrator's client still reaches the named tenant's own tool.
+    let orchestrator = service
+        .invoke_cli(grpc_request(
+            invoke_cli_request("tenant-a"),
+            &bearer(SYSTEM),
+        ))
+        .await
+        .expect_err("the gate refuses the subcommand");
+    assert!(
+        !is_not_found(&orchestrator) && orchestrator.code() != tonic::Code::PermissionDenied,
+        "the orchestrator could not reach tenant-a's CLI tool: {orchestrator:?}"
+    );
+}
+
 /// A tenant registers its CLI tool with the secret it runs with, named by
 /// where it is in the tenant's vault (ADR-167 D11.2).
 #[tokio::test]

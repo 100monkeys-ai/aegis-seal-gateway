@@ -73,8 +73,9 @@ pub struct CliCallOptions {
 impl InternalCaller {
     /// The tenant a call acts for, from the tenant the request names and
     /// the verified caller (ADR-100): naming none, or its own, the caller
-    /// acts for its own tenant; a service account may act for another it
-    /// names; anyone else is refused.
+    /// acts for its own tenant; a delegating service account (one of the
+    /// configured operator clients, `auth::delegating_kind`; ITEM-56) may act
+    /// for another it names; anyone else is refused.
     pub fn acting_for(
         requested: &str,
         verified_tenant: Option<String>,

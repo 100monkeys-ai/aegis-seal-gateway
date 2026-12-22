@@ -12,6 +12,9 @@ pub struct GatewayConfig {
     pub auth_disabled: bool,
     /// JWT claim name used to determine operator role (ADR-088 S6). Default: "aegis_role".
     pub operator_role_claim: String,
+    /// The operator clients, by `azp`, whose service account may act for a
+    /// tenant a request names; see `GatewayAuthConfig::operator_delegating_clients`.
+    pub operator_delegating_clients: Vec<String>,
     pub seal_jwt_audience: String,
     /// The orchestrator's published SEAL signing keys: the only keys a SEAL
     /// security token is verified against.
@@ -118,6 +121,7 @@ impl GatewayConfig {
             seal_jwt_audience: manifest.spec.auth.seal_jwt_audience,
             seal_jwt_jwks,
             seal_jwt_jwks_issuer: manifest.spec.auth.seal_jwt_jwks_issuer,
+            operator_delegating_clients: manifest.spec.auth.operator_delegating_clients,
             openbao_addr: manifest
                 .spec
                 .credentials

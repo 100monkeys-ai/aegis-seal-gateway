@@ -834,6 +834,7 @@ mod tests {
             operator_jwt_audience: "audience".to_string(),
             auth_disabled,
             operator_role_claim: "aegis_role".to_string(),
+            operator_delegating_clients: vec!["aegis-orchestrator".to_string()],
             seal_jwt_audience: "seal-audience".to_string(),
             seal_jwt_jwks: std::sync::Arc::new(
                 crate::infrastructure::jwks_validator::JwksValidator::with_cached_jwks(

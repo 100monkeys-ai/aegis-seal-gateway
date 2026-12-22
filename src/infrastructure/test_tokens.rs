@@ -387,6 +387,7 @@ pub fn gateway_config_trusting_test_keys(
         operator_jwt_audience: ACCEPTED_AUDIENCE.to_string(),
         auth_disabled: false,
         operator_role_claim: "aegis_role".to_string(),
+        operator_delegating_clients: vec!["aegis-orchestrator".to_string()],
         seal_jwt_audience: ACCEPTED_AUDIENCE.to_string(),
         seal_jwt_jwks: std::sync::Arc::new(
             crate::infrastructure::jwks_validator::JwksValidator::with_cached_jwks(trusted_jwks()),

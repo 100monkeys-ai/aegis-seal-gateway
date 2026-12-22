@@ -168,7 +168,37 @@ pub async fn verify_operator_token(
             &config.operator_jwt_audience,
         )
         .await?;
-    check_operator_role(&claims, &config.operator_role_claim)
+    let (tenant_id, identity_kind) = check_operator_role(&claims, &config.operator_role_claim)?;
+    Ok((
+        tenant_id,
+        delegating_kind(
+            identity_kind,
+            claims.get_claim("azp").as_deref(),
+            &config.operator_delegating_clients,
+        ),
+    ))
+}
+
+/// The identity kind an operator token delegates with (ADR-100), held to the
+/// clients the configuration names: a service account acts for a tenant a
+/// request names only when its token's `azp` is one of
+/// `operator_delegating_clients`, the orchestrator's client by default. Any
+/// other service account the realm issues is bound to its own tenant, as a
+/// consumer is (aegis-architecture ITEM-56; ADR-167 D3's act token replaces
+/// this with a tenant the issuer attests).
+pub fn delegating_kind(
+    identity_kind: IdentityKind,
+    azp: Option<&str>,
+    delegating_clients: &[String],
+) -> IdentityKind {
+    match (identity_kind, azp) {
+        (IdentityKind::ServiceAccount, Some(azp))
+            if delegating_clients.iter().any(|client| client == azp) =>
+        {
+            IdentityKind::ServiceAccount
+        }
+        _ => IdentityKind::Consumer,
+    }
 }
 
 #[cfg(test)]
@@ -257,5 +287,37 @@ mod tests {
         let (tenant, kind) = check_operator_role(&claims, "aegis_role").expect("ok");
         assert_eq!(tenant.as_deref(), Some("tenant-x"));
         assert_eq!(kind, IdentityKind::ServiceAccount);
+    }
+
+    #[test]
+    fn only_a_named_client_delegates() {
+        let clients = vec!["aegis-orchestrator".to_string()];
+        assert_eq!(
+            delegating_kind(
+                IdentityKind::ServiceAccount,
+                Some("aegis-orchestrator"),
+                &clients
+            ),
+            IdentityKind::ServiceAccount
+        );
+        for azp in [Some("another-client"), None] {
+            assert_eq!(
+                delegating_kind(IdentityKind::ServiceAccount, azp, &clients),
+                IdentityKind::Consumer,
+                "{azp:?} delegated"
+            );
+        }
+        assert_eq!(
+            delegating_kind(IdentityKind::Consumer, Some("aegis-orchestrator"), &clients),
+            IdentityKind::Consumer
+        );
+        assert_eq!(
+            delegating_kind(
+                IdentityKind::ServiceAccount,
+                Some("aegis-orchestrator"),
+                &[]
+            ),
+            IdentityKind::Consumer
+        );
     }
 }

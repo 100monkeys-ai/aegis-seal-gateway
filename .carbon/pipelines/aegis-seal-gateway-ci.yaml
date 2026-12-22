@@ -1,0 +1,259 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 100monkeys.ai
+#
+# aegis-seal-gateway's ci pipeline (zaru ITEM-1132; Carbon Forge ADR-0216,
+# ADR-0217 D2.2 and D4; zaru ADR-0229): the checks of .github/workflows/*.yml
+# translated onto AEGIS, as aegis-orchestrator's were (zaru ITEM-726). Its
+# parity with GitHub, job by job, is recorded on ITEM-1132, and
+# tests/carbon_pipelines.rs names every GitHub job's state, or the reason it
+# has none yet.
+#
+# The pipeline is named for the tree, not `ci`: a pipeline name is unique in
+# the workspace (Carbon SCM R12.1), and aegis-orchestrator's is `ci`.
+#
+# Until the cutover this pipeline only shadows GitHub (ADR-0229 D1.3): its
+# runs never gate and never publish, and are compared with GitHub's runs on
+# the same commit, job by job (ADR-0229 D2).
+#
+# Translated: ci.yml (check, fmt, test), docs-verification.yml (verify-docs)
+# and security.yml's rust-audit. Not yet, each with its reason in the test:
+# security.yml's codeql, docker-pr.yml, docker-publish.yml, crates-publish.yml
+# and release.yml.
+#
+# The run's tree is materialized by the start into the volume `tree` (AEGIS
+# ADR-147 C4); each step mounts it read-only at /workspace and works on a
+# copy, so no step's writes reach another's. That is GitHub's
+# actions/checkout. ci.yml checks out with `submodules: true`: the run's tree
+# holds vendor/aegis-proto, the Carbon submodule tree, at the commit the
+# tree's link pins (Carbon SCM R3.32, ITEM-1112). build.rs reads
+# vendor/aegis-proto/proto/seal_gateway.proto and its vendored protoc.
+#
+# The toolchain is rust-toolchain.toml's (1.98.1, clippy and rustfmt): rustup
+# in the image installs it on the first cargo call, as dtolnay/rust-toolchain
+# installed it on GitHub. The registry, the toolchain and the target are
+# cached per job, as Swatinem/rust-cache cached them. cmake is installed
+# where the crate is built, as GitHub's ubuntu-latest runner carries it, for
+# aws-lc-sys.
+#
+# Images: every image is pinned by digest through ghcr.io/100monkeys-ai/mirror
+# (scripts/ci/base-images.sh; 100monkeys-ai/image-mirror images.yaml):
+#   rust      public.ecr.aws/docker/library/rust 1-slim-bookworm  sha256:e7e97f5b…
+#   postgres  public.ecr.aws/docker/library/postgres 16           sha256:a58e0deb…  (ci.yml's)
+name: aegis-seal-gateway-ci
+
+# push to main is lane.landed, a version tag is cut.taken, a pull request is
+# lane.updated: the definition is always the trunk's (ADR-0217 D2.3). Every
+# lane runs: no paths filter on lane.updated (the zaru-fleet coordinator,
+# 2026-12-22, on zaru ITEM-1089), so docs-verification.yml's paths filter and
+# security.yml's weekly schedule are not carried over (recorded on
+# ITEM-1132).
+on:
+  lane.updated: {}
+  lane.landed: {}
+  cut.taken: {}
+
+# A trunk run's group is its revision, which no other run shares, so
+# cancel_in_progress cancels only a lane's earlier run (ADR-0217 D3.10).
+concurrency:
+  group: 'aegis-seal-gateway-ci-{{#if input.carbon_pipeline.lane}}lane-{{input.carbon_pipeline.lane}}{{else}}rev-{{input.carbon_pipeline.revision_id}}{{/if}}'
+  cancel_in_progress: true
+
+spec:
+  apiVersion: 100monkeys.ai/v1
+  kind: Workflow
+  metadata:
+    name: aegis-seal-gateway-ci
+    version: '1.0.0'
+    description: The aegis-seal-gateway ci pipeline, translated from .github/workflows.
+    labels:
+      pipeline: aegis-seal-gateway-ci
+  spec:
+    initial_state: START
+    states:
+      # Every job needs START, as every GitHub job starts from the event: the
+      # initial state cannot declare needs (AEGIS ADR-015, Update of
+      # 2026-12-19), and a needs state starts once START has ended.
+      START:
+        kind: Action
+        action: update_blackboard
+        args:
+          pipeline: aegis-seal-gateway-ci
+          revision: '{{input.carbon_pipeline.revision_id}}'
+        transitions: []
+
+      # ---- ci.yml check: Check & Clippy -----------------------------------
+      CHECK:
+        kind: ContainerRun
+        name: Check & Clippy
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            apt-get update
+            apt-get install -y --no-install-recommends cmake
+            cp -a /workspace/. /src/ && cd /src
+            cargo check --locked
+            cargo clippy --all-targets --locked -- -D warnings
+            # Every image is pulled from our registry (the same guard
+            # aegis-orchestrator runs).
+            scripts/ci/base-images.sh
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: /cache/target
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 4000, memory: 8Gi, timeout: 60m }
+        cache:
+          key: cargo-aegis-seal-gateway-check
+          restore_keys: [cargo-aegis-seal-gateway-]
+          paths: [/usr/local/rustup, /usr/local/cargo/registry, /cache/target]
+        network:
+          egress:
+            - preset: crates
+            - preset: apt-debian
+            - { host: static.rust-lang.org, ports: [443], protocol: tls }
+        transitions: []
+
+      # ---- ci.yml fmt: Rustfmt --------------------------------------------
+      FMT:
+        kind: ContainerRun
+        name: Rustfmt
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            cp -a /workspace/. /src/ && cd /src
+            cargo fmt --all -- --check
+        env:
+          CARGO_TERM_COLOR: always
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 1000, memory: 2Gi, timeout: 20m }
+        cache:
+          key: rustup-aegis-seal-gateway
+          restore_keys: [rustup-]
+          paths: [/usr/local/rustup]
+        network:
+          egress:
+            - { host: static.rust-lang.org, ports: [443], protocol: tls }
+        transitions: []
+
+      # ---- ci.yml test: Test ----------------------------------------------
+      # GitHub's postgres service, with the same image, user, password and
+      # database, is this state's service, reached by name instead of
+      # localhost; DATABASE_URL names it so.
+      TEST:
+        kind: ContainerRun
+        name: Test
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            apt-get update
+            apt-get install -y --no-install-recommends cmake
+            cp -a /workspace/. /src/ && cd /src
+            cargo test --locked
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: /cache/target
+          DATABASE_URL: postgres://postgres:postgres@postgres:5432/seal_gateway_test
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 4000, memory: 8Gi, timeout: 60m }
+        services:
+          - name: postgres
+            image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/postgres@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811
+            env:
+              POSTGRES_USER: postgres
+              POSTGRES_PASSWORD: postgres
+              POSTGRES_DB: seal_gateway_test
+            ports: [5432]
+        cache:
+          key: cargo-aegis-seal-gateway-test
+          restore_keys: [cargo-aegis-seal-gateway-]
+          paths: [/usr/local/rustup, /usr/local/cargo/registry, /cache/target]
+        network:
+          egress:
+            - preset: crates
+            - preset: apt-debian
+            - { host: static.rust-lang.org, ports: [443], protocol: tls }
+          peers:
+            - { service: postgres, ports: [5432] }
+        transitions: []
+
+      # ---- docs-verification.yml verify-docs: Verify Documentation Builds -
+      # The proto is copied to proto-vendor/aegis as the workflow copies it,
+      # the layout a packaged crate builds from.
+      VERIFY_DOCS:
+        kind: ContainerRun
+        name: Verify Documentation Builds
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            apt-get update
+            apt-get install -y --no-install-recommends cmake
+            cp -a /workspace/. /src/ && cd /src
+            mkdir -p proto-vendor/aegis
+            cp vendor/aegis-proto/proto/seal_gateway.proto proto-vendor/aegis/seal_gateway.proto
+            cargo doc --locked --no-deps --document-private-items -p aegis-seal-gateway
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: /cache/target
+          RUSTDOCFLAGS: --cfg docsrs -D warnings
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 4000, memory: 8Gi, timeout: 60m }
+        cache:
+          key: cargo-aegis-seal-gateway-doc
+          restore_keys: [cargo-aegis-seal-gateway-]
+          paths: [/usr/local/rustup, /usr/local/cargo/registry, /cache/target]
+        network:
+          egress:
+            - preset: crates
+            - preset: apt-debian
+            - { host: static.rust-lang.org, ports: [443], protocol: tls }
+        transitions: []
+
+      # ---- security.yml rust-audit: Rust Security Audit -------------------
+      # rustsec/audit-check runs cargo-audit over Cargo.lock with
+      # .cargo/audit.toml's ignores; here cargo-audit is installed from
+      # crates.io and run the same way. It fetches the RustSec advisory
+      # database from GitHub. audit-check's GitHub check annotations and
+      # issues have no counterpart: the run's log carries the findings.
+      RUST_AUDIT:
+        kind: ContainerRun
+        name: Rust Security Audit
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            cp -a /workspace/. /src/ && cd /src
+            cargo install cargo-audit --locked
+            cargo audit
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: /cache/target
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 2000, memory: 4Gi, timeout: 30m }
+        cache:
+          key: cargo-aegis-seal-gateway-audit
+          restore_keys: [cargo-aegis-seal-gateway-]
+          paths: [/usr/local/rustup, /usr/local/cargo/registry, /usr/local/cargo/bin, /cache/target]
+        network:
+          egress:
+            - preset: crates
+            - { host: static.rust-lang.org, ports: [443], protocol: tls }
+            - { host: github.com, ports: [443], protocol: tls }
+        transitions: []

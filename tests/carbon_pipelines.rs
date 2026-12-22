@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 100monkeys.ai
+//! This repository's Carbon pipeline (zaru ITEM-1132; Carbon Forge ADR-0216,
+//! ADR-0217 D2.2 and D4; zaru ADR-0229).
+//!
+//! `.carbon/pipelines/aegis-seal-gateway-ci.yaml` is the checks of
+//! `.github/workflows/*.yml` translated onto AEGIS: one inline manifest that
+//! Carbon Forge dispatches on every lane, every landing and every cut. These
+//! tests read it as Carbon Forge's pipeline reader takes it: exactly the keys
+//! `name`, `on`, `concurrency` and `spec`, `name` the file's, `spec` an inline
+//! manifest of kind Workflow. The pipeline is named for the tree, because a
+//! pipeline name is unique in a workspace (Carbon SCM R12.1) and
+//! aegis-orchestrator's is `ci`.
+//!
+//! Every job of every GitHub workflow is in [`JOBS`]: translated, naming the
+//! state that runs it, or not yet, naming why. A job added to a workflow
+//! without its entry fails here, as does an entry naming a job or a state
+//! that is not there.
+
+use serde_norway::{Mapping, Value};
+
+const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+
+/// The pipeline's name, and its file's under `.carbon/pipelines`.
+const PIPELINE: &str = "aegis-seal-gateway-ci";
+
+/// What became of a GitHub job.
+enum Job {
+    /// Translated: the state of the pipeline that runs it.
+    State(&'static str),
+    /// Not translated yet, and why.
+    NotYet(&'static str),
+}
+
+use Job::{NotYet, State};
+
+/// Every job of `.github/workflows`, by workflow file and job id.
+const JOBS: &[(&str, &str, Job)] = &[
+    ("ci.yml", "check", State("CHECK")),
+    ("ci.yml", "fmt", State("FMT")),
+    ("ci.yml", "test", State("TEST")),
+    (
+        "docs-verification.yml",
+        "verify-docs",
+        State("VERIFY_DOCS"),
+    ),
+    ("security.yml", "rust-audit", State("RUST_AUDIT")),
+    (
+        "security.yml",
+        "codeql",
+        NotYet("CodeQL reports to GitHub code scanning, which has no Carbon counterpart; it stays on GitHub until the cutover names its replacement (ADR-0229 D2)"),
+    ),
+    (
+        "docker-pr.yml",
+        "build",
+        NotYet("the Dockerfile copies aegis-seal-gateway/ from a context one directory above the tree, as GitHub checks out; an image.build's context lies in the run's tree, so it waits for the image step at the cutover"),
+    ),
+    (
+        "docker-publish.yml",
+        "build-and-push",
+        NotYet("publishing the image waits for the cutover (ADR-0229 D2)"),
+    ),
+    (
+        "docker-publish.yml",
+        "deploy",
+        NotYet("becomes a Subworkflow of the registered aegis-deploy workflow at the cutover"),
+    ),
+    (
+        "crates-publish.yml",
+        "verify",
+        NotYet("runs on a version tag only, ahead of the crates.io publish it guards, and moves with that publish at the cutover"),
+    ),
+    (
+        "crates-publish.yml",
+        "publish",
+        NotYet("publishing to crates.io waits for the cutover (ADR-0229 D2)"),
+    ),
+    (
+        "crates-publish.yml",
+        "publish-docs",
+        NotYet("follows the crates.io publish at the cutover"),
+    ),
+    (
+        "crates-publish.yml",
+        "publish-summary",
+        NotYet("reports the crates.io publish, and moves with it at the cutover"),
+    ),
+    (
+        "release.yml",
+        "build-linux",
+        NotYet("release binaries are built on a version tag for the GitHub release, which stays on GitHub until the cutover"),
+    ),
+    (
+        "release.yml",
+        "build-macos",
+        NotYet("needs a macOS runner, which AEGIS has not; the GitHub release stays on GitHub until the cutover"),
+    ),
+    (
+        "release.yml",
+        "create-release",
+        NotYet("creates the GitHub release, which stays on GitHub until the cutover"),
+    ),
+];
+
+fn read(path: &str) -> String {
+    std::fs::read_to_string(format!("{ROOT}/{path}"))
+        .unwrap_or_else(|e| panic!("{path} is not readable: {e}"))
+}
+
+fn pipeline() -> Mapping {
+    let path = format!(".carbon/pipelines/{PIPELINE}.yaml");
+    let doc: Value =
+        serde_norway::from_str(&read(&path)).unwrap_or_else(|e| panic!("{path} is not YAML: {e}"));
+    match doc {
+        Value::Mapping(m) => m,
+        other => panic!("{path} is not a mapping: {other:?}"),
+    }
+}
+
+fn spec() -> Mapping {
+    match pipeline().get("spec") {
+        Some(Value::Mapping(m)) => m.clone(),
+        other => panic!("{PIPELINE}'s spec is not a manifest: {other:?}"),
+    }
+}
+
+fn states() -> Mapping {
+    spec()["spec"]["states"]
+        .as_mapping()
+        .expect("the manifest has states")
+        .clone()
+}
+
+/// Every workflow file and its job ids.
+fn github_jobs() -> Vec<(String, String)> {
+    let mut files: Vec<String> = std::fs::read_dir(format!("{ROOT}/.github/workflows"))
+        .expect(".github/workflows exists")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|f| f.ends_with(".yml") || f.ends_with(".yaml"))
+        .collect();
+    files.sort();
+    let mut jobs = Vec::new();
+    for file in files {
+        let workflow: Value =
+            serde_norway::from_str(&read(&format!(".github/workflows/{file}"))).unwrap();
+        for job in workflow["jobs"]
+            .as_mapping()
+            .unwrap_or_else(|| panic!("{file} has jobs"))
+            .keys()
+        {
+            jobs.push((file.clone(), job.as_str().unwrap().to_string()));
+        }
+    }
+    jobs
+}
+
+#[test]
+fn the_pipelines_are_this_trees_ci_and_nothing_else() {
+    let mut names: Vec<String> = std::fs::read_dir(format!("{ROOT}/.carbon/pipelines"))
+        .expect(".carbon/pipelines exists")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, [format!("{PIPELINE}.yaml")]);
+}
+
+#[test]
+fn the_envelope_is_what_carbon_forge_reads() {
+    let pipeline = pipeline();
+    let mut keys: Vec<String> = pipeline
+        .keys()
+        .map(|k| k.as_str().expect("a string key").to_string())
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["concurrency", "name", "on", "spec"]);
+    assert_eq!(pipeline.get("name").and_then(Value::as_str), Some(PIPELINE));
+    assert_eq!(
+        spec().get("kind").and_then(Value::as_str),
+        Some("Workflow"),
+        "spec must be an inline AEGIS manifest of kind Workflow"
+    );
+}
+
+/// Every lane gets a run: no filter on any trigger (the zaru-fleet
+/// coordinator, 2026-12-22, on zaru ITEM-1089).
+#[test]
+fn every_lane_landing_and_cut_starts_a_run() {
+    let on = match pipeline().get("on") {
+        Some(Value::Mapping(m)) => m.clone(),
+        other => panic!("{PIPELINE}'s on is not a mapping: {other:?}"),
+    };
+    let mut events: Vec<&str> = on.keys().map(|k| k.as_str().unwrap()).collect();
+    events.sort();
+    assert_eq!(events, ["cut.taken", "lane.landed", "lane.updated"]);
+    for (event, filters) in &on {
+        let filters = filters.as_mapping().cloned().unwrap_or_default();
+        assert!(
+            filters.is_empty(),
+            "{} filters {:?}: every lane, landing and cut runs {PIPELINE}",
+            event.as_str().unwrap(),
+            filters
+        );
+    }
+}
+
+/// The manifest starts at START, and every other state needs states that
+/// exist, so none is unreachable.
+#[test]
+fn every_state_starts_from_start() {
+    assert_eq!(spec()["spec"]["initial_state"].as_str(), Some("START"));
+    let states = states();
+    assert!(states.contains_key("START"), "the manifest has no START");
+    for (name, state) in &states {
+        let name = name.as_str().unwrap();
+        if name == "START" {
+            continue;
+        }
+        let needs = state["needs"]
+            .as_sequence()
+            .unwrap_or_else(|| panic!("{name} needs nothing, so it never starts"));
+        assert!(
+            !needs.is_empty(),
+            "{name} needs nothing, so it never starts"
+        );
+        for need in needs {
+            let need = need.as_str().unwrap();
+            assert!(
+                states.contains_key(need),
+                "{name} needs {need}, which is no state"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_github_job_has_its_state_or_a_reason() {
+    let jobs = github_jobs();
+    let missing: Vec<String> = jobs
+        .iter()
+        .filter(|(file, job)| !JOBS.iter().any(|(f, j, _)| f == file && j == job))
+        .map(|(file, job)| format!("{file} {job}"))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "GitHub jobs with no state and no reason: {missing:?}"
+    );
+    let states = states();
+    for (file, job, what) in JOBS {
+        assert!(
+            jobs.iter().any(|(f, j)| f == file && j == job),
+            "JOBS names {file} {job}, which .github/workflows has not"
+        );
+        match what {
+            State(state) => assert!(
+                states.contains_key(*state),
+                "{file} {job} is translated to {state}, which {PIPELINE} has not"
+            ),
+            NotYet(reason) => assert!(
+                !reason.trim().is_empty(),
+                "{file} {job} is not translated and names no reason"
+            ),
+        }
+    }
+}
+
+/// Every image a state or service pulls is ours or our mirror's
+/// (scripts/ci/base-images.sh), or a template naming a built image.
+#[test]
+fn every_image_is_pulled_from_our_registry() {
+    fn walk(v: &Value, at: &str, out: &mut Vec<String>) {
+        match v {
+            Value::Mapping(m) => {
+                for (k, v) in m {
+                    let k = k.as_str().unwrap_or("?");
+                    if k == "image" {
+                        if let Some(image) = v.as_str() {
+                            if !image.contains("{{") && !image.starts_with("ghcr.io/100monkeys-ai/")
+                            {
+                                out.push(format!("{at}.{k}: {image}"));
+                            }
+                        }
+                    }
+                    walk(v, &format!("{at}.{k}"), out);
+                }
+            }
+            Value::Sequence(s) => {
+                for (i, v) in s.iter().enumerate() {
+                    walk(v, &format!("{at}[{i}]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut refused = Vec::new();
+    walk(&Value::Mapping(spec()), "spec", &mut refused);
+    assert!(
+        refused.is_empty(),
+        "images not from ghcr.io/100monkeys-ai/: {refused:?}"
+    );
+}

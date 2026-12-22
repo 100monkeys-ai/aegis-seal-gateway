@@ -622,6 +622,49 @@ mod operator_plane_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// **A SEAL route serves only a call that carries an envelope**
+    /// (aegis-architecture ITEM-67, ADR-053 Pillar 5). The agent paths are
+    /// public to the operator check because the envelope authenticates them,
+    /// so a request with no envelope, or an operator bearer in its place, is
+    /// refused as the client's error and reaches no tool.
+    #[tokio::test]
+    async fn a_seal_call_without_an_envelope_is_refused() {
+        let (state, dir) = test_state().await;
+        let app = build_http_router(state);
+        let mut wrong = Vec::new();
+        for path in ["/v1/invoke", "/v1/seal/invoke"] {
+            for (case, body) in [
+                ("an empty body", ""),
+                ("an empty object", "{}"),
+                (
+                    "a tool call with no envelope",
+                    r#"{"tool":"tool-a","arguments":{}}"#,
+                ),
+            ] {
+                for caller in [&OperatorCaller::NoToken, &OperatorCaller::Orchestrator] {
+                    let mut request = Request::builder()
+                        .method(Method::POST)
+                        .uri(path)
+                        .header("content-type", "application/json");
+                    if let Some(value) = caller.authorization() {
+                        request = request.header("authorization", value);
+                    }
+                    let request = request.body(Body::from(body)).expect("request");
+                    let status = app.clone().oneshot(request).await.expect("router").status();
+                    if !status.is_client_error() {
+                        wrong.push(format!("{path}, {case}, with {}: {status}", caller.name()));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(
+            wrong.is_empty(),
+            "SEAL calls without an envelope were not refused:\n{}",
+            wrong.join("\n")
+        );
+    }
+
     #[tokio::test]
     async fn health_is_served_without_a_token() {
         let (state, dir) = test_state().await;

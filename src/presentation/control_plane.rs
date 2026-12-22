@@ -186,8 +186,20 @@ pub async fn delete_spec(
         .await
         .map_err(error_response)?;
     let caller = tenant.tenant_id.as_deref();
-    change(found, |s| reach(caller, s.tenant_id.as_deref()), "spec").map_err(error_response)?;
+    let spec =
+        change(found, |s| reach(caller, s.tenant_id.as_deref()), "spec").map_err(error_response)?;
     state.specs.delete(parsed).await.map_err(error_response)?;
+    audit_deletion(
+        &state,
+        "ApiSpecDeleted",
+        GatewayEvent::ApiSpecDeleted {
+            spec_id: parsed,
+            name: spec.name,
+            tenant_id: spec.tenant_id,
+            deleted_at: chrono::Utc::now(),
+        },
+    )
+    .await?;
     Ok(Json(json!({"deleted": true})))
 }
 
@@ -333,12 +345,24 @@ pub async fn delete_workflow(
         .await
         .map_err(error_response)?;
     let caller = tenant.tenant_id.as_deref();
-    change(found, |w| reach(caller, w.tenant_id.as_deref()), "workflow").map_err(error_response)?;
+    let workflow = change(found, |w| reach(caller, w.tenant_id.as_deref()), "workflow")
+        .map_err(error_response)?;
     state
         .workflows
         .delete(parsed)
         .await
         .map_err(error_response)?;
+    audit_deletion(
+        &state,
+        "WorkflowDeleted",
+        GatewayEvent::WorkflowDeleted {
+            workflow_id: parsed,
+            name: workflow.name,
+            tenant_id: workflow.tenant_id,
+            deleted_at: chrono::Utc::now(),
+        },
+    )
+    .await?;
     Ok(Json(json!({"deleted": true})))
 }
 
@@ -491,13 +515,41 @@ pub async fn delete_cli_tool(
         .find_by_name(caller, &name)
         .await
         .map_err(error_response)?;
-    change(found, |t| reach(caller, t.tenant_id.as_deref()), "cli tool").map_err(error_response)?;
+    let tool = change(found, |t| reach(caller, t.tenant_id.as_deref()), "cli tool")
+        .map_err(error_response)?;
     state
         .cli_tools
         .delete(caller, &name)
         .await
         .map_err(error_response)?;
+    audit_deletion(
+        &state,
+        "CliToolDeleted",
+        GatewayEvent::CliToolDeleted {
+            name: tool.name,
+            tenant_id: tool.tenant_id,
+            deleted_at: chrono::Utc::now(),
+        },
+    )
+    .await?;
     Ok(Json(json!({"deleted": true})))
+}
+
+/// Append a deletion's event to the audit store; a deletion that cannot be
+/// audited answers an error, as a registration that cannot be does
+/// (DEC-84 clause 5).
+async fn audit_deletion(
+    state: &AppState,
+    event_type: &str,
+    event: GatewayEvent,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let payload = serde_json::to_value(event)
+        .map_err(|e| error_response(GatewayError::Serialization(e.to_string())))?;
+    state
+        .audit_store
+        .append_event(event_type, &payload)
+        .await
+        .map_err(error_response)
 }
 
 #[utoipa::path(

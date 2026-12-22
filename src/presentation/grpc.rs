@@ -289,11 +289,25 @@ impl proto::tool_workflow_service_server::ToolWorkflowService for GatewayGrpcSer
             .find_by_id(crate::domain::WorkflowId(id))
             .await
             .map_err(internal)?;
-        change(found, |w| reach(caller, w.tenant_id.as_deref()), "workflow")
+        let workflow = change(found, |w| reach(caller, w.tenant_id.as_deref()), "workflow")
             .map_err(scope_status)?;
         self.state
             .workflows
             .delete(crate::domain::WorkflowId(id))
+            .await
+            .map_err(internal)?;
+        // Audited as an HTTP deletion is (DEC-84 clause 5).
+        let event = crate::domain::GatewayEvent::WorkflowDeleted {
+            workflow_id: crate::domain::WorkflowId(id),
+            name: workflow.name,
+            tenant_id: workflow.tenant_id,
+            deleted_at: chrono::Utc::now(),
+        };
+        let payload = serde_json::to_value(&event)
+            .map_err(|e| internal(GatewayError::Serialization(e.to_string())))?;
+        self.state
+            .audit_store
+            .append_event("WorkflowDeleted", &payload)
             .await
             .map_err(internal)?;
         Ok(Response::new(proto::DeleteWorkflowResponse {

@@ -809,3 +809,67 @@ async fn http_explorer_reaches_only_the_callers_tenants_spec() {
         "POST /v1/explorer on its own spec as tenant-a must reach it: {value}"
     );
 }
+
+/// Every deletion of a registration is audited, as its registration is,
+/// with the name it had and the tenant it belonged to, over HTTP and over
+/// gRPC (DEC-84 clause 5: "only admins create or delete them directly,
+/// with deletions audited"; aegis-architecture ITEM-94).
+#[tokio::test]
+async fn every_deletion_is_audited() {
+    let gw = Gateway::new().await;
+    let spec = gw.spec("spec-gone", A).await;
+    let wf = gw.workflow("wf-gone", &spec, A).await;
+    let wf_grpc = gw.workflow("wf-gone-grpc", &spec, A).await;
+    gw.ok(
+        Method::POST,
+        "/v1/cli-tools",
+        A,
+        Some(cli_tool_body("cli-gone", "alpine:a")),
+    )
+    .await;
+
+    gw.ok(Method::DELETE, &format!("/v1/workflows/{wf}"), A, None)
+        .await;
+    gw.grpc()
+        .delete_workflow(grpc_request(
+            proto::DeleteWorkflowRequest {
+                workflow_id: wf_grpc.clone(),
+            },
+            A,
+        ))
+        .await
+        .expect("tenant-a deletes its workflow over gRPC");
+    gw.ok(Method::DELETE, "/v1/cli-tools/cli-gone", A, None)
+        .await;
+    gw.ok(Method::DELETE, &format!("/v1/specs/{spec}"), A, None)
+        .await;
+
+    let url = format!("sqlite://{}", gw.dir.join("gateway.db").display());
+    let pool = sqlx::SqlitePool::connect(&url)
+        .await
+        .expect("open audit db");
+    let rows = sqlx::query_as::<_, (String, String)>(
+        "SELECT event_type, payload FROM gateway_events ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read audit rows");
+    let audited = |event_type: &str, name: &str| {
+        rows.iter().any(|(kind, payload)| {
+            let payload: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+            let event = &payload[event_type];
+            kind == event_type && event["name"] == name && event["tenant_id"] == "tenant-a"
+        })
+    };
+    for (event_type, name) in [
+        ("WorkflowDeleted", "wf-gone"),
+        ("WorkflowDeleted", "wf-gone-grpc"),
+        ("CliToolDeleted", "cli-gone"),
+        ("ApiSpecDeleted", "spec-gone"),
+    ] {
+        assert!(
+            audited(event_type, name),
+            "the deletion of {name} wrote no {event_type} event: {rows:?}"
+        );
+    }
+}

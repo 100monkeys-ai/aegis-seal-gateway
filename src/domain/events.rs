@@ -23,6 +23,27 @@ pub enum GatewayEvent {
         docker_image: String,
         registered_at: DateTime<Utc>,
     },
+    /// A spec's deletion, with the tenant it belonged to (`None`: global).
+    /// Deletions are audited as registrations are (DEC-84 clause 5).
+    ApiSpecDeleted {
+        spec_id: ApiSpecId,
+        name: String,
+        tenant_id: Option<String>,
+        deleted_at: DateTime<Utc>,
+    },
+    /// A workflow's deletion, over HTTP or gRPC (DEC-84 clause 5).
+    WorkflowDeleted {
+        workflow_id: WorkflowId,
+        name: String,
+        tenant_id: Option<String>,
+        deleted_at: DateTime<Utc>,
+    },
+    /// A CLI tool's deletion (DEC-84 clause 5).
+    CliToolDeleted {
+        name: String,
+        tenant_id: Option<String>,
+        deleted_at: DateTime<Utc>,
+    },
     WorkflowInvocationStarted {
         workflow_id: WorkflowId,
         execution_id: String,

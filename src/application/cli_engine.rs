@@ -415,8 +415,8 @@ impl CliEngine {
             }
         }
 
-        let (mut stdout, mut stderr, status_res) = run_output
-            .map_err(|_| GatewayError::Internal("cli invocation timeout".to_string()))?;
+        let (mut stdout, mut stderr, status_res) =
+            run_output.map_err(|_| GatewayError::Internal("cli invocation timeout".to_string()))?;
         if let Some((_, value)) = &secret {
             stdout = scrub(&stdout, value.as_bytes());
             stderr = scrub(&stderr, value.as_bytes());

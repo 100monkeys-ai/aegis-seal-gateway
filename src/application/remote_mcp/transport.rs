@@ -9,7 +9,7 @@
 //! here: only public addresses, only ports 443 and 80. A host name is resolved
 //! through a resolver that answers only public addresses, so the connection
 //! cannot be steered to a private one between the check and the dial;
-//! redirects are not followed.
+//! redirects are not followed, and no proxy from the environment is used.
 //!
 //! The credential is a parameter of each send and is held nowhere here. No
 //! log line or error built here carries it, a header value or the request
@@ -113,7 +113,11 @@ impl McpHttpClient {
     }
 
     fn build(policy: AddressPolicy, pool_idle: bool) -> anyhow::Result<Self> {
+        // No proxy from the environment (HTTP_PROXY, HTTPS_PROXY,
+        // ALL_PROXY): a proxy resolves the server's name itself, which would
+        // skip the public-only resolver and the address rule (aa ITEM-197).
         let mut builder = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(30));
@@ -501,6 +505,43 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// aa ITEM-197: no proxy from the environment carries an MCP dial. A
+    /// proxy resolves the server's name itself, so the public-only resolver
+    /// and the address rule would be skipped. The client is built with
+    /// HTTP_PROXY naming a local listener; a dial to a public name must never
+    /// reach that listener.
+    #[tokio::test]
+    async fn the_client_takes_no_proxy_from_the_environment() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let proxy = format!("http://{}", listener.local_addr().expect("addr"));
+        let names = ["HTTP_PROXY", "http_proxy"];
+        let before: Vec<_> = names.iter().map(|name| std::env::var_os(name)).collect();
+        for name in names {
+            std::env::set_var(name, &proxy);
+        }
+        let client = McpHttpClient::new(AddressPolicy::PublicOnly);
+        for (name, value) in names.iter().zip(before) {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        let client = client.expect("client");
+
+        let dial = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.http.get("http://mcp.example.test/mcp").send(),
+        );
+        let proxied = tokio::time::timeout(Duration::from_secs(3), listener.accept());
+        let (_, proxied) = tokio::join!(dial, proxied);
+        assert!(
+            proxied.is_err(),
+            "the MCP client sent its dial to the proxy named in the environment"
+        );
+    }
 
     #[test]
     fn only_public_addresses_and_web_ports_are_dialled() {

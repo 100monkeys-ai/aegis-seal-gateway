@@ -1,4 +1,4 @@
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde_json::{json, Value};
@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::application::ApiExplorerRequest;
 use crate::domain::SealEnvelope;
+use crate::infrastructure::auth::TenantContext;
 use crate::infrastructure::errors::{classify_seal_error, GatewayError, SealErrorResponse};
 use crate::presentation::control_plane::error_response;
 use crate::presentation::state::AppState;
@@ -67,16 +68,19 @@ pub async fn invoke_seal(
         (status = 200, description = "Sliced API exploration response"),
         (status = 400, description = "Validation error"),
         (status = 401, description = "Unauthorized"),
+        (status = 404, description = "No spec or operation the caller reads"),
     ),
     security(("bearer_jwt" = [])),
 )]
 pub async fn explore_api(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Json(req): Json<ApiExplorerRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // The spec resolves in the caller's tenant (ITEM-89).
     let result = state
         .explorer_service
-        .explore(req, None)
+        .explore(req, None, tenant.tenant_id.as_deref())
         .await
         .map_err(|err| {
             log_pool_timeout("explore_api", &err);

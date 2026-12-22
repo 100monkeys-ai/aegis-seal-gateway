@@ -664,3 +664,148 @@ async fn the_grpc_workflow_service_keeps_tenants_apart() {
         .expect_err("tenant-b builds a workflow on tenant-a's spec");
     assert_ne!(status.code(), tonic::Code::Ok);
 }
+
+/// An operator token as a consumer holds it: bound to `tenant`, and no
+/// service account, so it may act for its own tenant only (ADR-100).
+fn consumer_bearer(tenant: &str) -> String {
+    let claims = json!({
+        "iss": TRUSTED_ISSUER,
+        "aud": ACCEPTED_AUDIENCE,
+        "exp": now() + 3600,
+        "iat": now(),
+        "sub": "consumer-user-id",
+        "azp": "zaru-client",
+        "preferred_username": "consumer-user",
+        "aegis_role": "aegis:operator",
+        "tenant_id": tenant,
+    });
+    format!("Bearer {}", sign_rs256(trusted_key(), &claims))
+}
+
+fn explore_request(
+    spec_id: &str,
+    tenant_id: &str,
+    authorization: String,
+) -> tonic::Request<proto::ExploreApiRequest> {
+    let mut request = tonic::Request::new(proto::ExploreApiRequest {
+        execution_id: "exec-item-89".to_string(),
+        api_spec_id: spec_id.to_string(),
+        operation_id: "getX".to_string(),
+        parameters_json: "{}".to_string(),
+        tenant_id: tenant_id.to_string(),
+        ..Default::default()
+    });
+    request
+        .metadata_mut()
+        .insert("authorization", authorization.parse().expect("metadata"));
+    request
+}
+
+/// ITEM-89: gRPC `ExploreApi` reads a spec, and resolves its credential,
+/// only in the tenant its caller acts for. Another tenant's spec is answered
+/// as absent, never called with that tenant's credentials; a consumer naming
+/// another tenant is refused as `InvokeCli` refuses it. The spec's owner
+/// passes the scope (and stops at its human-delegated credential, which this
+/// call does not carry).
+#[tokio::test]
+async fn grpc_explore_api_reaches_only_the_callers_tenants_spec() {
+    use crate::presentation::grpc::proto::gateway_invocation_service_server::GatewayInvocationService;
+    let gw = Gateway::new().await;
+    let grpc = gw.grpc();
+    let spec_a = gw.spec("spec-a", A).await;
+
+    for (who, tenant_id, authorization) in [
+        ("a tenant-b consumer", "", consumer_bearer("tenant-b")),
+        (
+            "a tenant-b consumer naming tenant-b",
+            "tenant-b",
+            consumer_bearer("tenant-b"),
+        ),
+        (
+            "the orchestrator acting for tenant-b",
+            "tenant-b",
+            bearer(SYSTEM),
+        ),
+        ("an operator bound to tenant-b", "", bearer(B)),
+    ] {
+        let status = grpc
+            .explore_api(explore_request(&spec_a, tenant_id, authorization))
+            .await
+            .expect_err("tenant-a's spec explored from tenant-b");
+        assert_eq!(
+            status.code(),
+            tonic::Code::NotFound,
+            "ExploreApi on tenant-a's spec as {who}: {status}"
+        );
+    }
+
+    let status = grpc
+        .explore_api(explore_request(
+            &spec_a,
+            "tenant-a",
+            consumer_bearer("tenant-b"),
+        ))
+        .await
+        .expect_err("a tenant-b consumer acts for tenant-a");
+    assert_eq!(
+        status.code(),
+        tonic::Code::PermissionDenied,
+        "ExploreApi as a tenant-b consumer naming tenant-a: {status}"
+    );
+
+    for (who, tenant_id, authorization) in [
+        ("a tenant-a consumer", "", consumer_bearer("tenant-a")),
+        (
+            "the orchestrator acting for tenant-a",
+            "tenant-a",
+            bearer(SYSTEM),
+        ),
+    ] {
+        let status = grpc
+            .explore_api(explore_request(&spec_a, tenant_id, authorization))
+            .await
+            .expect_err("no user token for the human-delegated credential");
+        assert_ne!(
+            status.code(),
+            tonic::Code::NotFound,
+            "ExploreApi on tenant-a's spec as {who} must reach it: {status}"
+        );
+        assert_ne!(
+            status.code(),
+            tonic::Code::PermissionDenied,
+            "ExploreApi on tenant-a's spec as {who} must reach it: {status}"
+        );
+    }
+}
+
+/// ITEM-89: `POST /v1/explorer` reads a spec only in its caller's tenant:
+/// another tenant's spec answers 404, as one that does not exist would.
+#[tokio::test]
+async fn http_explorer_reaches_only_the_callers_tenants_spec() {
+    let gw = Gateway::new().await;
+    let spec_a = gw.spec("spec-a", A).await;
+    let body = json!({
+        "execution_id": "exec-item-89",
+        "api_spec_id": spec_a,
+        "operation_id": "getX",
+        "parameters": {},
+        "fields": [],
+        "include_hateoas_hints": false,
+    });
+
+    let (status, value) = gw
+        .call(Method::POST, "/v1/explorer", B, Some(body.clone()))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "POST /v1/explorer on tenant-a's spec as tenant-b: {value}"
+    );
+
+    let (status, value) = gw.call(Method::POST, "/v1/explorer", A, Some(body)).await;
+    assert_ne!(
+        status,
+        StatusCode::NOT_FOUND,
+        "POST /v1/explorer on its own spec as tenant-a must reach it: {value}"
+    );
+}

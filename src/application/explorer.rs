@@ -50,15 +50,23 @@ impl ExplorerService {
         }
     }
 
+    /// Explore a spec for a caller acting in `tenant_id` (ITEM-89). The spec
+    /// is one the caller reads, as `presentation::tenant_scope::reach`
+    /// decides: its tenant's own or a global one; with no tenant, a global
+    /// one only. Another tenant's spec is answered as absent, so an id
+    /// reveals nothing across tenants. The credential resolves in the same
+    /// tenant.
     pub async fn explore(
         &self,
         req: ApiExplorerRequest,
         zaru_user_token: Option<&str>,
+        tenant_id: Option<&str>,
     ) -> Result<ApiExplorerResponse, GatewayError> {
         let spec = self
             .specs
             .find_by_id(req.api_spec_id)
             .await?
+            .filter(|spec| spec.tenant_id.is_none() || spec.tenant_id.as_deref() == tenant_id)
             .ok_or_else(|| GatewayError::NotFound("api spec not found".to_string()))?;
         let operation = spec
             .operations
@@ -83,7 +91,7 @@ impl ExplorerService {
 
         let headers = match self
             .credential_resolver
-            .resolve(&spec.credential_path, zaru_user_token, None)
+            .resolve(&spec.credential_path, zaru_user_token, tenant_id)
             .await
         {
             Ok(headers) => {

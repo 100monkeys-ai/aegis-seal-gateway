@@ -427,8 +427,13 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
         &self,
         request: Request<proto::ExploreApiRequest>,
     ) -> Result<Response<proto::ExploreApiResponse>, Status> {
-        self.require_operator_metadata(request.metadata()).await?;
+        // The spec and its credential resolve in the tenant the caller acts
+        // for (ADR-100), as InvokeCli's names do; another tenant's spec is
+        // answered as absent (ITEM-89).
+        let (verified_tenant, identity_kind) =
+            self.require_operator_metadata(request.metadata()).await?;
         let req = request.into_inner();
+        let caller = acting_caller(&req.tenant_id, verified_tenant, identity_kind)?;
         self.record_invocation(
             "ExploreApi",
             &req.execution_id,
@@ -453,9 +458,13 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
                     include_hateoas_hints: req.include_hateoas_hints,
                 },
                 None,
+                caller.tenant.as_deref(),
             )
             .await
-            .map_err(internal)?;
+            .map_err(|err| match err {
+                GatewayError::NotFound(msg) => Status::not_found(msg),
+                other => internal(other),
+            })?;
 
         Ok(Response::new(proto::ExploreApiResponse {
             sliced_data_json: serde_json::to_string(&result.sliced_data)

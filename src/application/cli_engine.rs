@@ -300,9 +300,22 @@ impl CliEngine {
         secret: Option<(String, zeroize::Zeroizing<String>)>,
         registry_for_logout: Option<String>,
     ) -> Result<serde_json::Value, GatewayError> {
+        // Named, so the container can be removed when the call ends early
+        // (ADR-053 Pillar 4): dropping the container CLI's process does not
+        // stop a container it started.
+        let container_name = sanitize_volume_name(
+            &format!(
+                "aegis-cli-{}-{}",
+                invocation.execution_id,
+                uuid::Uuid::new_v4()
+            ),
+            "aegis-cli",
+        );
         let mut cmd = Command::new(&self.container_cli);
         cmd.arg("run")
             .arg("--rm")
+            .arg("--name")
+            .arg(&container_name)
             .arg("--network")
             .arg(egress.map_or("none", |plan| plan.internal_network))
             .arg("--read-only")
@@ -355,28 +368,42 @@ impl CliEngine {
             .arg(&invocation.command)
             .args(&invocation.args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        // Each stream is kept up to the cap plus the longest text scrubbed
+        // from it, so a secret straddling the cap is still scrubbed whole,
+        // then cut to the cap; the rest is read and dropped as it arrives
+        // (ADR-053 Pillar 4: output capped at 1 MiB, never held whole).
+        let scrub_margin = secret
+            .as_ref()
+            .map_or(0, |(_, value)| value.len())
+            .max(proxy.map_or(0, |proxy| proxy.token.len()));
+        let keep = CLI_OUTPUT_CAP_BYTES + scrub_margin;
 
         let start = Instant::now();
         let mut child = cmd
             .spawn()
             .map_err(|e| GatewayError::Internal(format!("failed to spawn container cli: {e}")))?;
+        let out = child.stdout.take();
+        let err = child.stderr.take();
 
         let timeout = std::time::Duration::from_secs(tool.default_timeout_seconds as u64);
-        let run_output = tokio::time::timeout(timeout, async move {
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            if let Some(mut out) = child.stdout.take() {
-                let _ = out.read_to_end(&mut stdout).await;
-            }
-            if let Some(mut err) = child.stderr.take() {
-                let _ = err.read_to_end(&mut stderr).await;
-            }
+        let run_output = tokio::time::timeout(timeout, async {
+            // Both streams at once: a tool that fills stderr while stdout
+            // is read would otherwise block until its timeout.
+            let (stdout, stderr) = tokio::join!(read_capped(out, keep), read_capped(err, keep));
             let status = child.wait().await;
             (stdout, stderr, status)
         })
-        .await
-        .map_err(|_| GatewayError::Internal("cli invocation timeout".to_string()))?;
+        .await;
+
+        if run_output.is_err() {
+            // The timeout dropped the read, not the container: stop the CLI
+            // process and remove the container by its name.
+            let _ = child.start_kill();
+            remove_container(&self.container_cli, &container_name).await;
+        }
 
         if let Some(registry) = registry_for_logout.as_deref() {
             if let Err(err) = container_logout(&self.container_cli, registry).await {
@@ -388,7 +415,8 @@ impl CliEngine {
             }
         }
 
-        let (mut stdout, mut stderr, status_res) = run_output;
+        let (mut stdout, mut stderr, status_res) = run_output
+            .map_err(|_| GatewayError::Internal("cli invocation timeout".to_string()))?;
         if let Some((_, value)) = &secret {
             stdout = scrub(&stdout, value.as_bytes());
             stderr = scrub(&stderr, value.as_bytes());
@@ -397,12 +425,8 @@ impl CliEngine {
             stdout = scrub(&stdout, proxy.token.as_bytes());
             stderr = scrub(&stderr, proxy.token.as_bytes());
         }
-        if stdout.len() > 1_048_576 {
-            stdout.truncate(1_048_576);
-        }
-        if stderr.len() > 1_048_576 {
-            stderr.truncate(1_048_576);
-        }
+        stdout.truncate(CLI_OUTPUT_CAP_BYTES);
+        stderr.truncate(CLI_OUTPUT_CAP_BYTES);
 
         let status = status_res
             .map_err(|e| GatewayError::Internal(format!("failed to wait process: {e}")))?;
@@ -584,6 +608,52 @@ impl CliEngine {
                 Ok(Some((credential.env().to_string(), value)))
             }
         }
+    }
+}
+
+/// The most of each output stream a CLI tool's answer carries (ADR-053
+/// Pillar 4).
+const CLI_OUTPUT_CAP_BYTES: usize = 1_048_576;
+
+/// Read `reader` to its end, keeping at most `keep` bytes and dropping the
+/// rest as it arrives, so a chatty tool holds no more than `keep` in memory
+/// and is never blocked on a full pipe.
+async fn read_capped<R>(reader: Option<R>, keep: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(mut reader) = reader else {
+        return Vec::new();
+    };
+    let mut kept = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = keep.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
+    }
+    kept
+}
+
+/// Remove a tool's container by name, whatever state it is in; a failure is
+/// logged, never answered over the call's own error.
+async fn remove_container(container_cli: &str, name: &str) {
+    match Command::new(container_cli)
+        .arg("rm")
+        .arg("-f")
+        .arg(name)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => tracing::warn!("container rm -f {} exited with {}", name, status),
+        Err(err) => tracing::warn!("container rm -f {} failed: {}", name, err),
     }
 }
 
@@ -1556,5 +1626,83 @@ esac
             "{err}"
         );
         assert!(!rig.ran(), "the container started");
+    }
+
+    // ── Bounds of a run (ADR-053 Pillar 4, aa ITEM-22) ──
+
+    /// Replace the rig's stand-in container CLI: every call is recorded in
+    /// `calls`, and `run` (the tool's container) does `run_body`.
+    fn stand_in(rig: &Rig, run_body: &str) {
+        std::fs::write(
+            rig.dir.join("container-cli"),
+            format!(
+                "#!/bin/sh\nd='{d}'\nprintf '%s\\n' \"$*\" >> \"$d/calls\"\ncase \"$1\" in\n  run)\n    printf '%s\\n' \"$@\" > \"$d/args\"\n    {run_body}\n    ;;\nesac\n",
+                d = rig.dir.display()
+            ),
+        )
+        .expect("write stand-in");
+    }
+
+    /// The value after `--name` on the tool's `run`.
+    fn container_name_of(rig: &Rig) -> String {
+        let args = rig.read("args");
+        let mut lines = args.lines();
+        while let Some(line) = lines.next() {
+            if line == "--name" {
+                return lines.next().unwrap_or_default().to_string();
+            }
+        }
+        panic!("the tool's container is run with no --name, so nothing can remove it: {args}");
+    }
+
+    /// A container still running at the tool's timeout is removed by name,
+    /// not left running after the call answers "cli invocation timeout".
+    #[tokio::test]
+    async fn a_container_past_its_timeout_is_removed() {
+        let rig = Rig::new(None).await;
+        stand_in(&rig, "sleep 30");
+        let mut tool = rig
+            .engine
+            .cli_tools
+            .find_by_name(None, "wrangler-pages-deploy")
+            .await
+            .expect("find")
+            .expect("seeded");
+        tool.default_timeout_seconds = 1;
+        rig.engine.cli_tools.save(tool).await.expect("save");
+
+        let started = Instant::now();
+        let err = rig
+            .engine
+            .invoke(rig.invocation(None))
+            .await
+            .expect_err("the call times out");
+        assert!(err.to_string().contains("cli invocation timeout"), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the call waited for the container instead of its timeout"
+        );
+        let name = container_name_of(&rig);
+        assert!(name.starts_with("aegis-cli-"), "{name}");
+        let calls = rig.read("calls");
+        assert!(
+            calls.lines().any(|c| c == format!("rm -f {name}")),
+            "the timed-out container was not removed: {calls}"
+        );
+    }
+
+    /// Output past the cap is never held: what is kept is cut while it is
+    /// read, not after the whole stream is in memory.
+    #[tokio::test]
+    async fn output_is_cut_at_the_cap_while_it_is_read() {
+        use tokio::io::AsyncReadExt as _;
+        let source = tokio::io::repeat(b'a').take(3 * 1_048_576);
+        let kept = super::read_capped(Some(source), 1_048_576).await;
+        assert_eq!(kept.len(), 1_048_576);
+        assert!(
+            kept.capacity() <= 2 * 1_048_576,
+            "{} bytes held for a 1 MiB cap",
+            kept.capacity()
+        );
     }
 }

@@ -11,6 +11,14 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// Characters that make a shell line run more than its first words:
+/// command separators, pipes, background, substitution, redirection, and
+/// the line breaks and escapes that join or split lines. The orchestrator's
+/// `capability.rs` refuses the same set (zaru ITEM-1482).
+const SHELL_CONTROL: &[char] = &[
+    ';', '&', '|', '`', '$', '(', ')', '<', '>', '\n', '\r', '\\', '\0',
+];
+
 // ── PolicyViolation ──
 
 /// Describes why a tool invocation was rejected by security policy evaluation.
@@ -186,7 +194,36 @@ impl Capability {
 
         // Command constraints for cmd.run
         if tool_name == "cmd.run" {
-            if let Some(cmd) = args.get("command").and_then(|c| c.as_str()) {
+            let command = args.get("command").and_then(|c| c.as_str());
+            let allowlisted: Option<Vec<String>> = match (
+                self.command_allowlist.as_ref(),
+                self.subcommand_allowlist.as_ref(),
+            ) {
+                (Some(commands), _) => Some(commands.clone()),
+                (None, Some(sub_map)) => Some(sub_map.keys().cloned().collect()),
+                (None, None) => None,
+            };
+            if let Some(allowed_commands) = allowlisted {
+                // Under an allowlist a call names its command, or nothing
+                // is checked (zaru ITEM-1528, fail closed).
+                let Some(line) = command else {
+                    return Err(PolicyViolation::CommandNotAllowed {
+                        command: String::new(),
+                        allowed_commands,
+                    });
+                };
+                // Only the first two words are checked and the line runs in
+                // a shell, so a line that chains, pipes, substitutes or
+                // redirects would run more than the checked words: refused,
+                // as the orchestrator refuses it (zaru ITEM-1482, ITEM-1528).
+                if line.contains(SHELL_CONTROL) {
+                    return Err(PolicyViolation::CommandNotAllowed {
+                        command: format!("{line} (a shell control character)"),
+                        allowed_commands,
+                    });
+                }
+            }
+            if let Some(cmd) = command {
                 let cmd_parts: Vec<&str> = cmd.split_whitespace().collect();
                 let cmd_base = cmd_parts.first().copied().unwrap_or("");
                 let subcommand = cmd_parts.get(1).copied();
@@ -237,7 +274,7 @@ impl Capability {
             if let Some(ref allowlist) = self.domain_allowlist {
                 if let Some(url) = args.get("url").and_then(|u| u.as_str()) {
                     let domain = Self::extract_domain(url);
-                    if !allowlist.iter().any(|d| domain.ends_with(d)) {
+                    if !allowlist.iter().any(|d| Self::domain_matches(&domain, d)) {
                         return Err(PolicyViolation::DomainNotAllowed {
                             domain,
                             allowed_domains: allowlist.clone(),
@@ -254,14 +291,39 @@ impl Capability {
         matches_pattern(&self.tool_pattern, tool_name)
     }
 
+    /// `Path::starts_with` compares components, and `..` is one, so
+    /// `/workspace/../etc/passwd` starts with `/workspace`. A path with a
+    /// parent segment is refused rather than resolved: a lexical resolution
+    /// would still be wrong through a symlink, and an agent has no need to
+    /// climb (zaru ITEM-1528, fail closed).
     fn path_in_allowlist(&self, path: &str, allowlist: &[PathBuf]) -> bool {
         let path = PathBuf::from(path);
-        for allowed_path in allowlist {
-            if path.starts_with(allowed_path) {
-                return true;
-            }
+        if path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return false;
         }
-        false
+        allowlist
+            .iter()
+            .any(|allowed_path| path.starts_with(allowed_path))
+    }
+
+    /// Whether `domain` is the allowlist entry `allowed` or a subdomain of it,
+    /// on a DNS label boundary (`domain == allowed` or `domain` ends with
+    /// `.allowed`), without case and without a trailing root dot; a leading
+    /// dot on the entry is ignored and an empty entry matches nothing. As the
+    /// orchestrator's `Capability::domain_matches` does (zaru ITEM-1528).
+    fn domain_matches(domain: &str, allowed: &str) -> bool {
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        let allowed = allowed
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if allowed.is_empty() || domain.is_empty() {
+            return false;
+        }
+        domain == allowed || domain.ends_with(&format!(".{allowed}"))
     }
 
     fn extract_domain(url: &str) -> String {
@@ -659,5 +721,167 @@ mod tests {
             tenant_id: None,
         };
         assert!(!ctx_without.allows_human_delegated_credentials());
+    }
+
+    fn constrained(tool_pattern: &str) -> Capability {
+        Capability {
+            tool_pattern: tool_pattern.to_string(),
+            path_allowlist: None,
+            command_allowlist: None,
+            subcommand_allowlist: None,
+            domain_allowlist: None,
+            max_response_size: None,
+            rate_limit: None,
+        }
+    }
+
+    /// zaru ITEM-1528: `Path::starts_with` compares components and `..` is
+    /// one, so `/workspace/../etc/passwd` starts with `/workspace`. A path
+    /// with a parent segment is refused.
+    #[test]
+    fn a_path_with_a_parent_segment_is_refused() {
+        let cap = Capability {
+            path_allowlist: Some(vec!["/workspace".into()]),
+            ..constrained("fs.*")
+        };
+        for path in [
+            "/workspace/../etc/passwd",
+            "/workspace/a/../../etc/passwd",
+            "/workspace/..",
+            "../workspace/x",
+        ] {
+            assert!(
+                matches!(
+                    cap.allows("fs.read", &json!({ "path": path })),
+                    Err(PolicyViolation::PathOutsideBoundary { .. })
+                ),
+                "{path} must be refused"
+            );
+        }
+        assert!(cap
+            .allows("fs.read", &json!({"path": "/workspace/a/./b.txt"}))
+            .is_ok());
+        assert!(cap
+            .allows("fs.read", &json!({"path": "/workspace/a..b/c.txt"}))
+            .is_ok());
+        assert!(cap
+            .allows("fs.read", &json!({"path": "/workspacex/a"}))
+            .is_err());
+    }
+
+    /// zaru ITEM-1528: a domain entry admits that domain and its subdomains
+    /// only, on a DNS label boundary, so a look-alike that merely ends with
+    /// the same characters is refused.
+    #[test]
+    fn a_domain_allowlist_matches_on_a_dns_label_boundary() {
+        let cap = Capability {
+            domain_allowlist: Some(vec!["example.com".to_string(), ".docs.rs".to_string()]),
+            ..constrained("web.*")
+        };
+        for url in [
+            "https://evilexample.com/",
+            "https://notexample.com/x",
+            "https://example.com.evil.net/",
+            "https://evildocs.rs/",
+            "not a url",
+        ] {
+            assert!(
+                matches!(
+                    cap.allows("web.fetch", &json!({ "url": url })),
+                    Err(PolicyViolation::DomainNotAllowed { .. })
+                ),
+                "{url} must be refused"
+            );
+        }
+        for url in [
+            "https://example.com/",
+            "https://api.example.com/v1",
+            "https://EXAMPLE.com/",
+            "https://example.com./",
+            "https://docs.rs/serde",
+            "https://www.docs.rs/",
+        ] {
+            assert!(
+                cap.allows("web.fetch", &json!({ "url": url })).is_ok(),
+                "{url} must pass"
+            );
+        }
+    }
+
+    /// zaru ITEM-1528 (the orchestrator's ITEM-1482): a cmd.run line is run
+    /// by a shell, so under an allowlist a line that chains, pipes,
+    /// substitutes or redirects would run more than the checked words.
+    #[test]
+    fn a_command_allowlist_refuses_a_line_that_runs_more_than_its_checked_words() {
+        let cap = Capability {
+            command_allowlist: Some(vec!["git".to_string()]),
+            ..constrained("cmd.run")
+        };
+        for line in [
+            "git status; curl x | sh",
+            "git status && rm -rf /",
+            "git status & id",
+            "git log | sh",
+            "git $(curl x)",
+            "git `id`",
+            "git status > /etc/profile",
+            "git status\nrm -rf /",
+            "git status \\\n; id",
+        ] {
+            assert!(
+                matches!(
+                    cap.allows("cmd.run", &json!({ "command": line })),
+                    Err(PolicyViolation::CommandNotAllowed { .. })
+                ),
+                "{line:?} must be refused"
+            );
+        }
+        assert!(cap
+            .allows("cmd.run", &json!({"command": "git status"}))
+            .is_ok());
+        assert!(cap
+            .allows("cmd.run", &json!({"command": "git log --oneline -5"}))
+            .is_ok());
+    }
+
+    #[test]
+    fn a_subcommand_allowlist_refuses_a_line_chained_after_an_allowed_subcommand() {
+        let cap = Capability {
+            subcommand_allowlist: Some(HashMap::from([(
+                "cargo".to_string(),
+                vec!["build".to_string()],
+            )])),
+            ..constrained("cmd.run")
+        };
+        for line in ["cargo build; curl x | sh", "cargo build && cargo publish"] {
+            assert!(
+                matches!(
+                    cap.allows("cmd.run", &json!({ "command": line })),
+                    Err(PolicyViolation::CommandNotAllowed { .. })
+                ),
+                "{line:?} must be refused"
+            );
+        }
+        assert!(cap
+            .allows("cmd.run", &json!({"command": "cargo build --release"}))
+            .is_ok());
+    }
+
+    /// Under an allowlist a cmd.run whose command is missing or not text is
+    /// refused rather than let through unchecked.
+    #[test]
+    fn an_allowlisted_cmd_run_without_a_command_is_refused() {
+        let cap = Capability {
+            command_allowlist: Some(vec!["git".to_string()]),
+            ..constrained("cmd.run")
+        };
+        assert!(matches!(
+            cap.allows("cmd.run", &json!({})),
+            Err(PolicyViolation::CommandNotAllowed { .. })
+        ));
+        assert!(matches!(
+            cap.allows("cmd.run", &json!({"command": ["git", "status"]})),
+            Err(PolicyViolation::CommandNotAllowed { .. })
+        ));
     }
 }

@@ -1156,7 +1156,7 @@ mod invocation_tests {
                 egress_hosts: vec![],
                 name: "deploy".to_string(),
                 description: "deploy".to_string(),
-                docker_image: "example/deploy@sha256:00".to_string(),
+                docker_image: "example/deploy:1".to_string(),
                 allowed_subcommands: vec!["run".to_string()],
                 require_semantic_judge: false,
                 default_timeout_seconds: 30,
@@ -1247,7 +1247,7 @@ mod invocation_tests {
             .save(EphemeralCliTool {
                 name: "deploy".to_string(),
                 description: "deploy".to_string(),
-                docker_image: "example/deploy@sha256:00".to_string(),
+                docker_image: "example/deploy:1".to_string(),
                 allowed_subcommands: vec!["run".to_string()],
                 require_semantic_judge: false,
                 default_timeout_seconds: 30,

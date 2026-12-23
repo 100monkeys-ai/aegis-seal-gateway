@@ -214,6 +214,7 @@ impl CliEngine {
             .find_by_name(tenant, &invocation.tool_name)
             .await?
             .ok_or_else(|| GatewayError::NotFound("CLI tool not found".to_string()))?;
+        tool.validate_image()?;
 
         match self
             .semantic_gate
@@ -1405,7 +1406,7 @@ esac
                     egress_hosts,
                     name: "wrangler-pages-deploy".to_string(),
                     description: "deploy".to_string(),
-                    docker_image: "example/wrangler@sha256:00".to_string(),
+                    docker_image: "example/wrangler:1".to_string(),
                     allowed_subcommands: vec!["pages".to_string()],
                     require_semantic_judge: false,
                     default_timeout_seconds: 30,
@@ -1677,6 +1678,33 @@ esac
                 }),
                 "{device} is not mounted at {target}: {args}"
             );
+        }
+    }
+
+    // ── Image (zaru ITEM-1525) ──
+
+    /// A tool registered before its image was checked is checked again when
+    /// it runs. Red first: on trunk the container CLI reads the image as a
+    /// flag, and the subcommand as the image.
+    #[tokio::test]
+    async fn a_stored_tool_whose_image_is_a_flag_is_refused_before_it_runs() {
+        for image in ["--privileged", "--volume=/:/host", "-it"] {
+            let rig = Rig::new(None).await;
+            let mut tool = rig
+                .engine
+                .cli_tools
+                .find_by_name(None, "wrangler-pages-deploy")
+                .await
+                .expect("find")
+                .expect("seeded");
+            tool.docker_image = image.to_string();
+            rig.engine.cli_tools.save(tool).await.expect("save");
+            let answer = rig.engine.invoke(rig.invocation(None)).await;
+            assert!(
+                matches!(answer, Err(GatewayError::Validation(_))),
+                "{image}: {answer:?}"
+            );
+            assert!(!rig.ran(), "{image} ran");
         }
     }
 

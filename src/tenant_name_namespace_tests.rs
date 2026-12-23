@@ -717,7 +717,7 @@ async fn a_service_account_other_than_the_orchestrators_cannot_invoke_for_anothe
 #[tokio::test]
 async fn a_cli_tool_registers_with_its_tenant_secret_named_by_path() {
     let gw = Gateway::new().await;
-    let mut body = cli_tool_body("wrangler-pages-deploy", "example/wrangler@sha256:00");
+    let mut body = cli_tool_body("wrangler-pages-deploy", "example/wrangler:1");
     body["credential"] = json!({"TenantSecret": {
         "path": "cloudflare/pages-deploy", "field": "token", "env": "CLOUDFLARE_API_TOKEN"
     }});
@@ -788,7 +788,7 @@ async fn the_credential_key_is_published_and_opens_what_is_sealed_to_it() {
 #[tokio::test]
 async fn a_tool_declares_its_egress_hosts_and_a_context_its_cli_egress() {
     let gw = Gateway::new().await;
-    let mut body = cli_tool_body("wrangler-pages-deploy", "example/wrangler@sha256:00");
+    let mut body = cli_tool_body("wrangler-pages-deploy", "example/wrangler:1");
     body["egress_hosts"] = json!(["api.cloudflare.com"]);
     gw.ok(Method::POST, "/v1/cli-tools", A, Some(body.clone()))
         .await;

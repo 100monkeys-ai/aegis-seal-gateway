@@ -732,7 +732,7 @@ mod tests {
                 egress_hosts: vec![],
                 name: "wrangler-pages-deploy".to_string(),
                 description: "deploy".to_string(),
-                docker_image: "example/wrangler@sha256:00".to_string(),
+                docker_image: "example/wrangler:1".to_string(),
                 allowed_subcommands: vec!["pages".to_string()],
                 require_semantic_judge: false,
                 default_timeout_seconds: 60,

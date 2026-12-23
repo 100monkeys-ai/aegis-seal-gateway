@@ -10,6 +10,7 @@ use crate::domain::{
 };
 use crate::infrastructure::auth::TenantContext;
 use crate::infrastructure::errors::{classify_seal_error, GatewayError, SealErrorResponse};
+use crate::infrastructure::http_client::HttpClient;
 use crate::infrastructure::openapi::parse_operations;
 use crate::presentation::state::AppState;
 use crate::presentation::tenant_scope::{
@@ -65,13 +66,14 @@ pub async fn register_spec(
     let raw_spec = if let Some(inline) = req.inline_json {
         inline
     } else if let Some(url) = req.source_fetch_url {
-        let body = reqwest::get(&url)
+        // The registrar names the URL, so it is fetched under the address,
+        // redirect and proxy rules of the API client (zaru ITEM-1527), not
+        // with a default client that dials anything and follows redirects.
+        HttpClient::new()
+            .map_err(error_response)?
+            .get_json(&url)
             .await
-            .map_err(|e| error_response(GatewayError::Http(e.to_string())))?
-            .json::<Value>()
-            .await
-            .map_err(|e| error_response(GatewayError::Http(e.to_string())))?;
-        body
+            .map_err(error_response)?
     } else {
         return Err(error_response(GatewayError::Validation(
             "provide inline_json or source_fetch_url".to_string(),

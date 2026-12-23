@@ -415,8 +415,10 @@ fn response_in_event(event: &str, request_id: Option<&Value>) -> Option<Value> {
     (is_response && matches).then_some(value)
 }
 
-/// Resolves a host name to its public addresses only (ADR-132 D5).
-struct PublicOnlyResolver;
+/// Resolves a host name to its public addresses only (ADR-132 D5). Shared
+/// with `infrastructure::http_client::HttpClient`, which dials API specs
+/// under the same rule (zaru ITEM-1527).
+pub(crate) struct PublicOnlyResolver;
 
 impl reqwest::dns::Resolve for PublicOnlyResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {

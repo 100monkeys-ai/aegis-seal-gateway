@@ -38,6 +38,9 @@ pub struct CliEngine {
     egress_proxy_image: Option<String>,
     /// This process's key for credentials sealed to it (ADR-167 D11.2).
     credential_key: Arc<CredentialKey>,
+    /// Where each call's own registry auth directory is made (ADR-053
+    /// Pillar 5): a memory-backed runtime directory where the host has one.
+    registry_auth_root: std::path::PathBuf,
 }
 
 pub struct CliInvocation {
@@ -97,6 +100,7 @@ impl CliEngine {
             egress_internal_network: config.cli_egress_internal_network,
             egress_proxy_image: config.cli_egress_proxy_image,
             credential_key,
+            registry_auth_root: registry_auth_root(),
         }
     }
 
@@ -181,7 +185,7 @@ impl CliEngine {
         let egress = self.egress_plan(&tool, &invocation)?;
         let secret = self.open_credential(&tool, &invocation, tenant)?;
 
-        let registry_for_logout = if let Some(path) = &tool.registry_credential_path {
+        let registry_auth = if let Some(path) = &tool.registry_credential_path {
             let resolution_path_label = credential_path_label(path);
             let target_service = credential_path_target_service(path);
             let creds = match self
@@ -225,12 +229,48 @@ impl CliEngine {
                 }
             };
 
-            container_login(&self.container_cli, &creds).await?;
-            Some(creds.registry)
+            // The call's own auth file, never the host's shared one that
+            // every other call on this gateway pulls with. It is removed when
+            // `registry_auth` drops, on every return path from here on.
+            let auth = RegistryAuth::create(&self.registry_auth_root)?;
+            container_login(&self.container_cli, &creds, &auth).await?;
+            Some((auth, creds.registry))
         } else {
             None
         };
 
+        let answer = self
+            .run_logged_in(
+                tool,
+                invocation,
+                egress,
+                secret,
+                registry_auth.as_ref().map(|(auth, _)| auth),
+            )
+            .await;
+        if let Some((auth, registry)) = &registry_auth {
+            if let Err(err) = container_logout(&self.container_cli, registry, auth).await {
+                tracing::warn!(
+                    "container logout failed for registry '{}': {}",
+                    registry,
+                    err
+                );
+            }
+        }
+        drop(registry_auth);
+        answer
+    }
+
+    /// The call from its start event on, its container CLI given the call's
+    /// own registry login where its tool names a registry credential.
+    async fn run_logged_in(
+        &self,
+        tool: crate::domain::EphemeralCliTool,
+        invocation: CliInvocation,
+        egress: Option<EgressPlan<'_>>,
+        secret: Option<(String, zeroize::Zeroizing<String>)>,
+        registry_auth: Option<&RegistryAuth>,
+    ) -> Result<serde_json::Value, GatewayError> {
         self.event_store
             .append_event(
                 "CliToolInvocationStarted",
@@ -268,7 +308,7 @@ impl CliEngine {
                 egress.as_ref(),
                 proxy.as_ref(),
                 secret,
-                registry_for_logout,
+                registry_auth,
             )
             .await;
         let Some(proxy) = proxy else {
@@ -299,7 +339,7 @@ impl CliEngine {
         egress: Option<&EgressPlan<'_>>,
         proxy: Option<&egress_proxy_runner::RunningProxy>,
         secret: Option<(String, zeroize::Zeroizing<String>)>,
-        registry_for_logout: Option<String>,
+        registry_auth: Option<&RegistryAuth>,
     ) -> Result<serde_json::Value, GatewayError> {
         // Named, so the container can be removed when the call ends early
         // (ADR-053 Pillar 4): dropping the container CLI's process does not
@@ -313,6 +353,10 @@ impl CliEngine {
             "aegis-cli",
         );
         let mut cmd = Command::new(&self.container_cli);
+        if let Some(auth) = registry_auth {
+            // The image is pulled with this call's login and no other.
+            auth.apply(&mut cmd);
+        }
         cmd.arg("run")
             .arg("--rm")
             .arg("--name")
@@ -404,16 +448,6 @@ impl CliEngine {
             // process and remove the container by its name.
             let _ = child.start_kill();
             remove_container(&self.container_cli, &container_name).await;
-        }
-
-        if let Some(registry) = registry_for_logout.as_deref() {
-            if let Err(err) = container_logout(&self.container_cli, registry).await {
-                tracing::warn!(
-                    "container logout failed for registry '{}': {}",
-                    registry,
-                    err
-                );
-            }
         }
 
         let (mut stdout, mut stderr, status_res) =
@@ -713,11 +747,92 @@ fn sanitize_volume_name(candidate: &str, fallback: &str) -> String {
     value
 }
 
+/// One call's registry login (ADR-053 Pillar 5): an auth file of its own, in
+/// a directory only this process reads (0700, its files 0600), given to the
+/// call's container CLI processes and to no other. The directory, and the
+/// credential in it, is removed when this drops, on every return path.
+struct RegistryAuth {
+    dir: std::path::PathBuf,
+}
+
+impl RegistryAuth {
+    /// The file docker reads under `DOCKER_CONFIG`.
+    const DOCKER_FILE: &'static str = "config.json";
+    /// The file podman is pointed at by `REGISTRY_AUTH_FILE`.
+    const PODMAN_FILE: &'static str = "auth.json";
+
+    fn create(root: &std::path::Path) -> Result<Self, GatewayError> {
+        use std::io::Write as _;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        let failed = |e: std::io::Error| {
+            GatewayError::Internal(format!("failed to make the call's registry auth file: {e}"))
+        };
+        let dir = root.join(format!("aegis-cli-auth-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(failed)?;
+        // From here on the drop removes the directory, whatever fails next.
+        let auth = Self { dir };
+        for name in [Self::DOCKER_FILE, Self::PODMAN_FILE] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(auth.dir.join(name))
+                .and_then(|mut file| file.write_all(b"{}"))
+                .map_err(failed)?;
+        }
+        Ok(auth)
+    }
+
+    /// Point a container CLI process at this call's auth file, for docker
+    /// and for podman, so it neither reads nor writes the host's.
+    fn apply(&self, cmd: &mut Command) {
+        cmd.env("DOCKER_CONFIG", &self.dir)
+            .env("REGISTRY_AUTH_FILE", self.dir.join(Self::PODMAN_FILE));
+    }
+}
+
+impl Drop for RegistryAuth {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_dir_all(&self.dir) {
+            tracing::warn!(
+                "removing the call's registry auth directory {} failed: {}",
+                self.dir.display(),
+                err
+            );
+        }
+    }
+}
+
+/// Where each call's registry auth directory is made: the runtime directory
+/// (`XDG_RUNTIME_DIR`), else `/dev/shm`, both memory-backed, so a registry
+/// credential is not written to disk (ADR-053 Pillar 5); else the temporary
+/// directory, with a warning.
+fn registry_auth_root() -> std::path::PathBuf {
+    let memory_backed = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .into_iter()
+        .chain([std::path::PathBuf::from("/dev/shm")])
+        .find(|dir| dir.is_dir());
+    memory_backed.unwrap_or_else(|| {
+        let dir = std::env::temp_dir();
+        tracing::warn!(
+            "no XDG_RUNTIME_DIR or /dev/shm: CLI tools' registry logins go to {}",
+            dir.display()
+        );
+        dir
+    })
+}
+
 async fn container_login(
     container_cli: &str,
     credentials: &RegistryCredentials,
+    auth: &RegistryAuth,
 ) -> Result<(), GatewayError> {
     let mut cmd = Command::new(container_cli);
+    auth.apply(&mut cmd);
     cmd.arg("login")
         .arg(&credentials.registry)
         .arg("--username")
@@ -761,8 +876,14 @@ async fn container_login(
     Ok(())
 }
 
-async fn container_logout(container_cli: &str, registry: &str) -> Result<(), GatewayError> {
-    let output = Command::new(container_cli)
+async fn container_logout(
+    container_cli: &str,
+    registry: &str,
+    auth: &RegistryAuth,
+) -> Result<(), GatewayError> {
+    let mut cmd = Command::new(container_cli);
+    auth.apply(&mut cmd);
+    let output = cmd
         .arg("logout")
         .arg(registry)
         .stdout(Stdio::null())
@@ -1706,5 +1827,356 @@ esac
             "{} bytes held for a 1 MiB cap",
             kept.capacity()
         );
+    }
+}
+
+/// A CLI tool's registry login is the call's own (ADR-053 Pillar 5): it goes
+/// to an auth file only that call's container CLI processes are given, never
+/// to the gateway host's shared one, and it is gone when the call ends,
+/// however it ends. The container CLI is a stand-in script that writes a
+/// login where the real CLIs do (`REGISTRY_AUTH_FILE` for podman, else
+/// `$DOCKER_CONFIG/config.json` for docker, else the host's shared file) and
+/// records which auth file each process used and what the tool's run saw in
+/// it.
+#[cfg(test)]
+mod registry_auth_tests {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use async_trait::async_trait;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use tokio::sync::RwLock;
+
+    use super::*;
+    use crate::domain::{
+        CliEgress, CliEgressMode, CredentialRef, EphemeralCliTool, EphemeralCliToolRepository,
+        EphemeralCliToolSummary,
+    };
+
+    #[derive(Default)]
+    struct Tools(RwLock<HashMap<String, EphemeralCliTool>>);
+
+    #[async_trait]
+    impl EphemeralCliToolRepository for Tools {
+        async fn save(&self, tool: EphemeralCliTool) -> Result<(), GatewayError> {
+            self.0.write().await.insert(tool.name.clone(), tool);
+            Ok(())
+        }
+        async fn find_by_name(
+            &self,
+            _tenant: Option<&str>,
+            name: &str,
+        ) -> Result<Option<EphemeralCliTool>, GatewayError> {
+            Ok(self.0.read().await.get(name).cloned())
+        }
+        async fn list_for_tenant(
+            &self,
+            _tenant_id: Option<&str>,
+        ) -> Result<Vec<EphemeralCliToolSummary>, GatewayError> {
+            Ok(Vec::new())
+        }
+        async fn delete(&self, _tenant: Option<&str>, _name: &str) -> Result<(), GatewayError> {
+            Ok(())
+        }
+    }
+
+    struct NoEvents;
+
+    #[async_trait]
+    impl EventStore for NoEvents {
+        async fn append_event(
+            &self,
+            _event_type: &str,
+            _payload: &serde_json::Value,
+        ) -> Result<(), GatewayError> {
+            Ok(())
+        }
+    }
+
+    /// An OpenBao KV that answers each tenant's registry credential.
+    async fn openbao() -> String {
+        let secret = |user: &'static str, password: &'static str| {
+            get(move || async move {
+                Json(serde_json::json!({"data": {"data": {
+                    "registry": "registry.example",
+                    "username": user,
+                    "password": password,
+                }}}))
+            })
+        };
+        let router = Router::new()
+            .route(
+                "/v1/secret/data/registry/tenant-a",
+                secret("user-a", "pw-a"),
+            )
+            .route(
+                "/v1/secret/data/registry/tenant-b",
+                secret("user-b", "pw-b"),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+
+    struct Rig {
+        dir: PathBuf,
+        engine: CliEngine,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Rig {
+        async fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("gw-cli-auth-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let cli = dir.join("container-cli");
+            std::fs::write(
+                &cli,
+                format!(
+                    r#"#!/bin/sh
+d='{d}'
+auth="$REGISTRY_AUTH_FILE"
+if [ -z "$auth" ] && [ -n "$DOCKER_CONFIG" ]; then auth="$DOCKER_CONFIG/config.json"; fi
+if [ -z "$auth" ]; then auth="$d/host-auth.json"; fi
+printf '%s %s\n' "$1" "$auth" >> "$d/calls"
+case "$1" in
+  login) cat > "$auth" ;;
+  logout) rm -f "$auth" ;;
+  run)
+    if [ "$2" = "-d" ]; then exit 0; fi
+    name=""
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "--name" ]; then name="$a"; fi
+      prev="$a"
+    done
+    sleep 1
+    printf '%s %s\n' "$name" "$(cat "$auth" 2>/dev/null)" >> "$d/seen"
+    ;;
+esac
+"#,
+                    d = dir.display()
+                ),
+            )
+            .expect("write stand-in");
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+            let tools = Arc::new(Tools::default());
+            for tenant in ["tenant-a", "tenant-b"] {
+                tools
+                    .save(EphemeralCliTool {
+                        egress_hosts: Vec::new(),
+                        name: format!("tool-{tenant}"),
+                        description: "a tool from a private registry".to_string(),
+                        docker_image: format!("registry.example/{tenant}/tool:1"),
+                        allowed_subcommands: vec!["plan".to_string()],
+                        require_semantic_judge: false,
+                        default_timeout_seconds: 30,
+                        registry_credential_path: Some(CredentialResolutionPath::StaticRef(
+                            CredentialRef {
+                                key: format!("registry/{tenant}"),
+                            },
+                        )),
+                        credential: None,
+                        tenant_id: Some(tenant.to_string()),
+                    })
+                    .await
+                    .expect("seed");
+            }
+            let mut config = super::tests_config();
+            config.container_cli = cli.display().to_string();
+            config.openbao_addr = Some(openbao().await);
+            config.openbao_token = Some("openbao-test-token".to_string());
+            config.cli_egress_network = Some("aegis-cli-egress".to_string());
+            config.cli_egress_internal_network = Some("aegis-cli-internal".to_string());
+            config.cli_egress_proxy_image = Some("example/seal-gateway@sha256:11".to_string());
+            let engine = CliEngine::new(
+                tools,
+                CredentialResolver::new(config.clone()),
+                SemanticGate::new(None),
+                Arc::new(NoEvents),
+                config,
+                Arc::new(CredentialKey::generate()),
+            );
+            Self { dir, engine }
+        }
+
+        fn invocation(&self, execution_id: &str, tenant: &str) -> CliInvocation {
+            CliInvocation {
+                execution_id: execution_id.to_string(),
+                security_context: "internal".to_string(),
+                cli_egress: Default::default(),
+                tool_name: format!("tool-{tenant}"),
+                command: "plan".to_string(),
+                args: vec![],
+                fsal_mounts: vec![CliFsalMount {
+                    volume_id: "vol-1".to_string(),
+                    mount_path: "/workspace".to_string(),
+                    read_only: false,
+                    remote_path: format!("/{execution_id}/vol-1"),
+                }],
+                tenant_id: Some(tenant.to_string()),
+                zaru_user_token: None,
+                allow_human_delegated_credentials: false,
+                authenticated_tenant: Some(tenant.to_string()),
+                authenticated_identity_kind: IdentityKind::Consumer,
+                sealed_credential: None,
+            }
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.dir.join(name)).unwrap_or_default()
+        }
+
+        fn host_auth(&self) -> String {
+            self.dir.join("host-auth.json").display().to_string()
+        }
+
+        /// The auth file each `verb` process of the container CLI used.
+        fn auth_files(&self, verb: &str) -> Vec<String> {
+            let prefix = format!("{verb} ");
+            self.read("calls")
+                .lines()
+                .filter_map(|line| line.strip_prefix(prefix.as_str()))
+                .map(ToString::to_string)
+                .collect()
+        }
+    }
+
+    /// Two tenants' calls at once, each to its own registry credential: each
+    /// logs in to an auth file of its own, never the host's, its tool's run
+    /// sees its own login and not the other's, and both files are gone when
+    /// the calls end.
+    #[tokio::test]
+    async fn concurrent_calls_log_in_to_their_own_auth_files_and_never_the_hosts() {
+        let rig = Rig::new().await;
+        let (a, b) = tokio::join!(
+            rig.engine.invoke(rig.invocation("exec-a", "tenant-a")),
+            rig.engine.invoke(rig.invocation("exec-b", "tenant-b")),
+        );
+        a.expect("tenant A's call runs");
+        b.expect("tenant B's call runs");
+
+        let calls = rig.read("calls");
+        let logins = rig.auth_files("login");
+        assert_eq!(logins.len(), 2, "{calls}");
+        assert!(
+            logins.iter().all(|file| *file != rig.host_auth()),
+            "a call logged in to the host's shared auth file: {calls}"
+        );
+        assert_ne!(
+            logins[0], logins[1],
+            "two calls logged in to one auth file: {calls}"
+        );
+        for run in rig.auth_files("run") {
+            assert!(
+                logins.contains(&run),
+                "a tool ran with an auth file no login of its call wrote: {calls}"
+            );
+        }
+
+        let seen = rig.read("seen");
+        for (execution, own, other) in [("exec-a", "pw-a", "pw-b"), ("exec-b", "pw-b", "pw-a")] {
+            let line = seen
+                .lines()
+                .find(|line| line.starts_with(&format!("aegis-cli-{execution}-")))
+                .unwrap_or_else(|| panic!("{execution} did not run: {seen}"));
+            assert!(
+                line.contains(own) && !line.contains(other),
+                "{execution}'s run saw another call's login: {line}"
+            );
+        }
+
+        for file in &logins {
+            let file = Path::new(file);
+            assert!(
+                !file.exists(),
+                "a call's auth file was left behind: {}",
+                file.display()
+            );
+            assert!(
+                !file.parent().is_some_and(Path::exists),
+                "a call's auth directory was left behind: {}",
+                file.display()
+            );
+        }
+    }
+
+    /// A call that fails after its login and before its tool ends (its
+    /// egress proxy does not start; it has no mount) leaves its credential
+    /// in no auth file.
+    #[tokio::test]
+    async fn a_call_that_fails_after_its_login_leaves_its_credential_nowhere() {
+        for cause in ["the egress proxy does not start", "the call has no mount"] {
+            let rig = Rig::new().await;
+            let mut invocation = rig.invocation("exec-b", "tenant-b");
+            if cause == "the call has no mount" {
+                invocation.fsal_mounts.clear();
+            } else {
+                let mut tool = rig
+                    .engine
+                    .cli_tools
+                    .find_by_name(None, "tool-tenant-b")
+                    .await
+                    .expect("find")
+                    .expect("seeded");
+                tool.egress_hosts = vec!["api.example.com".to_string()];
+                rig.engine.cli_tools.save(tool).await.expect("save");
+                invocation.cli_egress = CliEgress {
+                    mode: CliEgressMode::Open,
+                };
+            }
+            rig.engine
+                .invoke(invocation)
+                .await
+                .expect_err("the call fails");
+
+            let calls = rig.read("calls");
+            let logins = rig.auth_files("login");
+            assert_eq!(logins.len(), 1, "{cause}: {calls}");
+            assert!(
+                !rig.read("host-auth.json").contains("pw-b"),
+                "{cause}: the credential is left in the host's shared auth file: {calls}"
+            );
+            let file = Path::new(&logins[0]);
+            assert!(
+                !file.exists(),
+                "{cause}: the call's auth file was left behind: {}",
+                file.display()
+            );
+            assert!(
+                !file.parent().is_some_and(Path::exists),
+                "{cause}: the call's auth directory was left behind: {}",
+                file.display()
+            );
+        }
+    }
+
+    /// The call's auth directory is this process's alone (0700, its files
+    /// 0600), and dropping it removes it.
+    #[test]
+    fn a_calls_auth_directory_is_private_and_removed_on_drop() {
+        let root = std::env::temp_dir();
+        let auth = super::RegistryAuth::create(&root).expect("create");
+        let dir = auth.dir.clone();
+        let mode =
+            |path: &Path| std::fs::metadata(path).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+        for name in ["config.json", "auth.json"] {
+            assert_eq!(mode(&dir.join(name)), 0o600, "{name}");
+        }
+        drop(auth);
+        assert!(!dir.exists(), "dropping it left {}", dir.display());
     }
 }

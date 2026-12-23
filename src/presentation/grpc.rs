@@ -4,7 +4,7 @@ use tonic::{Request, Response, Status};
 
 use crate::application::ApiExplorerRequest;
 use crate::domain::{CliToolCredential, StepErrorPolicy, ToolWorkflow, WorkflowStep};
-use crate::infrastructure::auth::{verify_operator_token, IdentityKind};
+use crate::infrastructure::auth::{verify_operator, IdentityKind, OperatorIdentity};
 use crate::infrastructure::errors::{
     GatewayError, RefusalCode, REFUSAL_CODE_METADATA, RETRY_AFTER_METADATA,
 };
@@ -31,6 +31,24 @@ impl GatewayGrpcService {
         metadata: &MetadataMap,
     ) -> Result<(Option<String>, IdentityKind), Status> {
         require_operator_metadata_for_config(&self.state.config, metadata).await
+    }
+
+    /// The tenant of a caller that may create or delete a registration: an
+    /// `aegis:admin` bound to no tenant, or the delegating orchestrator
+    /// (DEC-84 clause 5; `auth::may_register`; aegis-architecture ITEM-94).
+    /// Anyone else is refused with PermissionDenied.
+    #[allow(clippy::result_large_err)]
+    async fn require_registrar_metadata(
+        &self,
+        metadata: &MetadataMap,
+    ) -> Result<Option<String>, Status> {
+        let operator = verified_operator_metadata(&self.state.config, metadata).await?;
+        if !operator.registrar {
+            return Err(Status::permission_denied(
+                "only an admin bound to no tenant, or the orchestrator, creates or deletes a registration",
+            ));
+        }
+        Ok(operator.tenant_id)
     }
 
     /// Audit an invocation RPC with who it acts for (AEGIS ADR-132 G2). The
@@ -107,8 +125,24 @@ async fn require_operator_metadata_for_config(
     config: &crate::infrastructure::config::GatewayConfig,
     metadata: &MetadataMap,
 ) -> Result<(Option<String>, IdentityKind), Status> {
+    let operator = verified_operator_metadata(config, metadata).await?;
+    Ok((operator.tenant_id, operator.identity_kind))
+}
+
+/// The verified operator token of the gRPC `authorization` metadata. With
+/// `auth_disabled` set: no tenant, a consumer, and a registrar, as the HTTP
+/// middleware treats a dev caller.
+#[allow(clippy::result_large_err)]
+async fn verified_operator_metadata(
+    config: &crate::infrastructure::config::GatewayConfig,
+    metadata: &MetadataMap,
+) -> Result<OperatorIdentity, Status> {
     if config.auth_disabled {
-        return Ok((None, IdentityKind::Consumer));
+        return Ok(OperatorIdentity {
+            tenant_id: None,
+            identity_kind: IdentityKind::Consumer,
+            registrar: true,
+        });
     }
 
     let auth = metadata
@@ -120,7 +154,7 @@ async fn require_operator_metadata_for_config(
         .or_else(|| auth.strip_prefix("bearer "))
         .ok_or_else(|| Status::unauthenticated("invalid bearer metadata"))?;
 
-    verify_operator_token(config, token)
+    verify_operator(config, token)
         .await
         .map_err(|status| match status {
             axum::http::StatusCode::UNAUTHORIZED => {
@@ -139,8 +173,7 @@ impl proto::tool_workflow_service_server::ToolWorkflowService for GatewayGrpcSer
         &self,
         request: Request<proto::CreateWorkflowRequest>,
     ) -> Result<Response<proto::CreateWorkflowResponse>, Status> {
-        let (tenant_id, _identity_kind) =
-            self.require_operator_metadata(request.metadata()).await?;
+        let tenant_id = self.require_registrar_metadata(request.metadata()).await?;
         let workflow = request
             .into_inner()
             .workflow
@@ -279,8 +312,7 @@ impl proto::tool_workflow_service_server::ToolWorkflowService for GatewayGrpcSer
         &self,
         request: Request<proto::DeleteWorkflowRequest>,
     ) -> Result<Response<proto::DeleteWorkflowResponse>, Status> {
-        let (tenant_id, _identity_kind) =
-            self.require_operator_metadata(request.metadata()).await?;
+        let tenant_id = self.require_registrar_metadata(request.metadata()).await?;
         let id = parse_uuid(&request.into_inner().workflow_id).map_err(invalid)?;
         let caller = tenant_id.as_deref();
         let found = self

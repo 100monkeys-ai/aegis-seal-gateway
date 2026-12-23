@@ -42,7 +42,9 @@ pub async fn require_operator(
     }
     if app_state.config.auth_disabled {
         let mut request = request;
-        request.extensions_mut().insert(TenantContext::new(None));
+        request
+            .extensions_mut()
+            .insert(TenantContext::new(None, true));
         return Ok(next.run(request).await);
     }
 
@@ -57,13 +59,13 @@ pub async fn require_operator(
         .or_else(|| auth.strip_prefix("bearer "))
         .ok_or(StatusCode::UNAUTHORIZED)?;
 
-    let (tenant_id, _) = verify_operator_token(&app_state.config, token).await?;
+    let operator = verify_operator(&app_state.config, token).await?;
 
     // Inject tenant context into request extensions for downstream handlers (ADR-056).
     let mut request = request;
     request
         .extensions_mut()
-        .insert(TenantContext::new(tenant_id));
+        .insert(TenantContext::new(operator.tenant_id, operator.registrar));
 
     Ok(next.run(request).await)
 }
@@ -111,15 +113,21 @@ pub enum IdentityKind {
 /// `tenant_id` is the authenticated tenant slug derived from the verified
 /// JWT (or `None` when authentication is disabled in dev). A SEAL call's
 /// identity kind (ADR-100) is read from its verified token
-/// (`seal::verify_and_extract`), never from here.
+/// (`seal::verify_and_extract`), never from here. `registrar` says whether
+/// the caller may create or delete a registration (`may_register`); with
+/// authentication disabled in dev every caller may.
 #[derive(Debug, Clone)]
 pub struct TenantContext {
     pub tenant_id: Option<String>,
+    pub registrar: bool,
 }
 
 impl TenantContext {
-    pub fn new(tenant_id: Option<String>) -> Self {
-        Self { tenant_id }
+    pub fn new(tenant_id: Option<String>, registrar: bool) -> Self {
+        Self {
+            tenant_id,
+            registrar,
+        }
     }
 }
 
@@ -156,10 +164,21 @@ fn identity_kind_from_jwt_claims(
     )
 }
 
-pub async fn verify_operator_token(
+/// A verified operator token: the tenant it is bound to (`None` for a
+/// system identity), the identity kind it delegates with (ADR-100, held to
+/// `operator_delegating_clients`), and whether it may create or delete a
+/// registration (`may_register`).
+#[derive(Debug, Clone)]
+pub struct OperatorIdentity {
+    pub tenant_id: Option<String>,
+    pub identity_kind: IdentityKind,
+    pub registrar: bool,
+}
+
+pub async fn verify_operator(
     config: &GatewayConfig,
     token: &str,
-) -> Result<(Option<String>, IdentityKind), StatusCode> {
+) -> Result<OperatorIdentity, StatusCode> {
     let claims = config
         .jwks_validator
         .validate(
@@ -169,14 +188,30 @@ pub async fn verify_operator_token(
         )
         .await?;
     let (tenant_id, identity_kind) = check_operator_role(&claims, &config.operator_role_claim)?;
-    Ok((
+    let identity_kind = delegating_kind(
+        identity_kind,
+        claims.get_claim("azp").as_deref(),
+        &config.operator_delegating_clients,
+    );
+    let admin = claims.get_claim(&config.operator_role_claim).as_deref() == Some("aegis:admin");
+    let registrar = may_register(admin, tenant_id.as_deref(), identity_kind);
+    Ok(OperatorIdentity {
         tenant_id,
-        delegating_kind(
-            identity_kind,
-            claims.get_claim("azp").as_deref(),
-            &config.operator_delegating_clients,
-        ),
-    ))
+        identity_kind,
+        registrar,
+    })
+}
+
+/// Whether an operator token may create or delete a registration (a spec, a
+/// workflow, a CLI tool) directly: only an `aegis:admin` bound to no tenant,
+/// and the delegating orchestrator service account, which registers what
+/// the tool-builder workflow's registrar approved (DEC-84 clause 5, "only
+/// admins create or delete them directly", and tenant users "never call the
+/// gateway directly"; aegis-architecture ITEM-94, decided by the ITEM-56
+/// precedent). A tenant's own admin or operator token, and a person's
+/// operator token, may not.
+pub fn may_register(admin: bool, tenant_id: Option<&str>, identity_kind: IdentityKind) -> bool {
+    identity_kind == IdentityKind::ServiceAccount || (admin && tenant_id.is_none())
 }
 
 /// The identity kind an operator token delegates with (ADR-100), held to the
@@ -287,6 +322,17 @@ mod tests {
         let (tenant, kind) = check_operator_role(&claims, "aegis_role").expect("ok");
         assert_eq!(tenant.as_deref(), Some("tenant-x"));
         assert_eq!(kind, IdentityKind::ServiceAccount);
+    }
+
+    #[test]
+    fn only_an_unbound_admin_or_the_delegating_orchestrator_registers() {
+        let tenant = Some("tenant-a");
+        assert!(may_register(true, None, IdentityKind::Consumer));
+        assert!(may_register(false, None, IdentityKind::ServiceAccount));
+        assert!(may_register(false, tenant, IdentityKind::ServiceAccount));
+        assert!(!may_register(true, tenant, IdentityKind::Consumer));
+        assert!(!may_register(false, None, IdentityKind::Consumer));
+        assert!(!may_register(false, tenant, IdentityKind::Consumer));
     }
 
     #[test]

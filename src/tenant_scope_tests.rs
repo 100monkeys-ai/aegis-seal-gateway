@@ -814,6 +814,236 @@ async fn http_explorer_reaches_only_the_callers_tenants_spec() {
 /// with the name it had and the tenant it belonged to, over HTTP and over
 /// gRPC (DEC-84 clause 5: "only admins create or delete them directly,
 /// with deletions audited"; aegis-architecture ITEM-94).
+/// A person's operator token with `role`, bound to `tenant` when one is
+/// given: no service account, so it delegates nothing.
+fn person_bearer(role: &str, tenant: Option<&str>) -> String {
+    let mut claims = json!({
+        "iss": TRUSTED_ISSUER,
+        "aud": ACCEPTED_AUDIENCE,
+        "exp": now() + 3600,
+        "iat": now(),
+        "sub": "person-user-id",
+        "preferred_username": "a-person",
+        "aegis_role": role,
+    });
+    if let Some(tenant) = tenant {
+        claims["tenant_id"] = json!(tenant);
+    }
+    format!("Bearer {}", sign_rs256(trusted_key(), &claims))
+}
+
+/// The status of one request made with `authorization`.
+async fn status_as(
+    gw: &Gateway,
+    authorization: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> StatusCode {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", authorization)
+        .header("content-type", "application/json")
+        .body(match body {
+            Some(body) => Body::from(body.to_string()),
+            None => Body::empty(),
+        })
+        .expect("request");
+    gw.app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("oneshot")
+        .status()
+}
+
+/// aegis-architecture ITEM-94 (DEC-84 clause 5, "only admins create or
+/// delete them directly"; the coordinator's W73b ruling by the ITEM-56
+/// precedent, `operator_delegating_clients`). Only an `aegis:admin` bound to
+/// no tenant, or the delegating orchestrator service account, creates or
+/// deletes a registration. Everyone else gets 403 and changes nothing: a
+/// tenant's own operator or admin token, or a person's operator token.
+/// Red first: on trunk every operator role creates and deletes.
+#[tokio::test]
+async fn only_an_unbound_admin_or_the_orchestrator_creates_or_deletes_a_registration() {
+    let gw = Gateway::new().await;
+    let kept = gw.spec("kept-spec", A).await;
+    for (who, authorization) in [
+        ("a tenant-a operator", person_bearer("aegis:operator", A)),
+        ("a tenant-a admin", person_bearer("aegis:admin", A)),
+        (
+            "an unbound person operator",
+            person_bearer("aegis:operator", SYSTEM),
+        ),
+    ] {
+        assert_eq!(
+            status_as(
+                &gw,
+                &authorization,
+                Method::POST,
+                "/v1/specs",
+                Some(spec_body("refused-spec"))
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "{who} registered a spec"
+        );
+        assert_eq!(
+            status_as(
+                &gw,
+                &authorization,
+                Method::POST,
+                "/v1/cli-tools",
+                Some(cli_tool_body("refused-tool", "example/refused:1")),
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "{who} registered a CLI tool"
+        );
+        assert_eq!(
+            status_as(
+                &gw,
+                &authorization,
+                Method::DELETE,
+                &format!("/v1/specs/{kept}"),
+                None
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "{who} deleted a spec"
+        );
+    }
+    assert_eq!(
+        status_as(
+            &gw,
+            &person_bearer("aegis:admin", SYSTEM),
+            Method::POST,
+            "/v1/specs",
+            Some(spec_body("admin-spec")),
+        )
+        .await,
+        StatusCode::OK,
+        "an admin bound to no tenant registers"
+    );
+    assert!(
+        !gw.spec("orchestrator-spec", A).await.is_empty(),
+        "the delegating orchestrator registers for its tenant"
+    );
+}
+
+/// aegis-architecture ITEM-94, the rest of the registrar rule (DEC-84 clause
+/// 5; W73b ruling 4, the ITEM-56 precedent): a workflow's registration and
+/// deletion, over HTTP and over gRPC, and a CLI tool's deletion are refused
+/// to every caller but an `aegis:admin` bound to no tenant and the delegating
+/// orchestrator (403, or PermissionDenied), and change nothing. Red first: on
+/// trunk every operator role does all of them.
+#[tokio::test]
+async fn the_registrar_rule_covers_workflows_and_tool_deletion_over_http_and_grpc() {
+    let gw = Gateway::new().await;
+    let spec = gw.spec("rule-spec", A).await;
+    let wf = gw.workflow("rule-wf", &spec, A).await;
+    gw.ok(
+        Method::POST,
+        "/v1/cli-tools",
+        A,
+        Some(cli_tool_body("rule-tool", "example/rule:1")),
+    )
+    .await;
+    let grpc = gw.grpc();
+    for (who, authorization) in [
+        ("a tenant-a operator", person_bearer("aegis:operator", A)),
+        ("a tenant-a admin", person_bearer("aegis:admin", A)),
+        (
+            "an unbound person operator",
+            person_bearer("aegis:operator", SYSTEM),
+        ),
+    ] {
+        assert_eq!(
+            status_as(
+                &gw,
+                &authorization,
+                Method::POST,
+                "/v1/workflows",
+                Some(workflow_body("refused-wf", &spec)),
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "{who} registered a workflow"
+        );
+        assert_eq!(
+            status_as(
+                &gw,
+                &authorization,
+                Method::DELETE,
+                &format!("/v1/workflows/{wf}"),
+                None,
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "{who} deleted a workflow"
+        );
+        assert_eq!(
+            status_as(
+                &gw,
+                &authorization,
+                Method::DELETE,
+                "/v1/cli-tools/rule-tool",
+                None,
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "{who} deleted a CLI tool"
+        );
+
+        let mut create = tonic::Request::new(proto::CreateWorkflowRequest {
+            workflow: Some(proto_workflow("", "refused-grpc-wf", &spec)),
+        });
+        create
+            .metadata_mut()
+            .insert("authorization", authorization.parse().expect("metadata"));
+        let status = grpc
+            .create_workflow(create)
+            .await
+            .expect_err("a workflow created over gRPC by a non-registrar");
+        assert_eq!(
+            status.code(),
+            tonic::Code::PermissionDenied,
+            "{who} created a workflow over gRPC: {status}"
+        );
+
+        let mut delete = tonic::Request::new(proto::DeleteWorkflowRequest {
+            workflow_id: wf.clone(),
+        });
+        delete
+            .metadata_mut()
+            .insert("authorization", authorization.parse().expect("metadata"));
+        let status = grpc
+            .delete_workflow(delete)
+            .await
+            .expect_err("a workflow deleted over gRPC by a non-registrar");
+        assert_eq!(
+            status.code(),
+            tonic::Code::PermissionDenied,
+            "{who} deleted a workflow over gRPC: {status}"
+        );
+    }
+
+    let names = gw.workflow_names(A).await;
+    assert!(
+        names.contains(&"rule-wf".to_string()),
+        "the workflow was kept: {names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|name| name == "refused-wf" || name == "refused-grpc-wf"),
+        "a refused registration was stored: {names:?}"
+    );
+    gw.ok(Method::DELETE, "/v1/cli-tools/rule-tool", A, None)
+        .await;
+}
+
 #[tokio::test]
 async fn every_deletion_is_audited() {
     let gw = Gateway::new().await;

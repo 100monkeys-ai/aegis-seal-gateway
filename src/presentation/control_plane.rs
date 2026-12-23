@@ -45,6 +45,7 @@ pub async fn register_spec(
     Extension(tenant): Extension<TenantContext>,
     Json(req): Json<RegisterSpecRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_registrar(&tenant)?;
     if let Some(source_url) = req.source_url.as_ref() {
         let existing = state
             .specs
@@ -179,6 +180,7 @@ pub async fn delete_spec(
     Extension(tenant): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_registrar(&tenant)?;
     let parsed = parse_api_spec_id(&id).map_err(error_response)?;
     let found = state
         .specs
@@ -230,6 +232,7 @@ pub async fn register_workflow(
     Extension(tenant): Extension<TenantContext>,
     Json(req): Json<RegisterWorkflowRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_registrar(&tenant)?;
     let api_spec_id = parse_api_spec_id(&req.api_spec_id).map_err(error_response)?;
     ensure_workflow_spec(&state, tenant.tenant_id.as_deref(), api_spec_id, &req.steps)
         .await
@@ -338,6 +341,7 @@ pub async fn delete_workflow(
     Extension(tenant): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_registrar(&tenant)?;
     let parsed = parse_workflow_id(&id).map_err(error_response)?;
     let found = state
         .workflows
@@ -405,6 +409,7 @@ pub async fn register_cli_tool(
     Extension(tenant): Extension<TenantContext>,
     Json(req): Json<RegisterCliToolRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_registrar(&tenant)?;
     let tool = EphemeralCliTool {
         egress_hosts: req.egress_hosts,
         name: req.name,
@@ -509,6 +514,7 @@ pub async fn delete_cli_tool(
     Extension(tenant): Extension<TenantContext>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_registrar(&tenant)?;
     let caller = tenant.tenant_id.as_deref();
     let found = state
         .cli_tools
@@ -533,6 +539,18 @@ pub async fn delete_cli_tool(
     )
     .await?;
     Ok(Json(json!({"deleted": true})))
+}
+
+/// Refuse a registration's creation or deletion (403) to a caller that is
+/// not a registrar: only an `aegis:admin` bound to no tenant and the
+/// delegating orchestrator service account create or delete one directly
+/// (DEC-84 clause 5; `auth::may_register`; aegis-architecture ITEM-94).
+fn require_registrar(tenant: &TenantContext) -> Result<(), (StatusCode, Json<Value>)> {
+    if tenant.registrar {
+        Ok(())
+    } else {
+        Err(error_response(GatewayError::Forbidden))
+    }
 }
 
 /// Append a deletion's event to the audit store; a deletion that cannot be

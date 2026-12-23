@@ -41,16 +41,16 @@
 #   postgres  public.ecr.aws/docker/library/postgres 16           sha256:a58e0deb…  (ci.yml's)
 name: aegis-seal-gateway-ci
 
-# push to main is lane.landed, a version tag is cut.taken, a pull request is
-# lane.updated: the definition is always the trunk's (ADR-0217 D2.3). Every
-# lane runs: no paths filter on lane.updated (the zaru-fleet coordinator,
-# 2026-12-22, on zaru ITEM-1089), so docs-verification.yml's paths filter and
-# security.yml's weekly schedule are not carried over (recorded on
+# push to main is lane.landed, a version tag is cut.taken. A lane runs this
+# only when asked, once it is ready to land (pipelines.run naming the lane,
+# on: manual), never on each patch (Jeshua, 2026-12-23, zaru ITEM-1341). The
+# definition is always the trunk's (ADR-0217 D2.3). docs-verification.yml's paths
+# filter and security.yml's weekly schedule are not carried over (recorded on
 # ITEM-1132).
 on:
-  lane.updated: {}
   lane.landed: {}
   cut.taken: {}
+  manual: {}
 
 # A trunk run's group is its revision, which no other run shares, so
 # cancel_in_progress cancels only a lane's earlier run (ADR-0217 D3.10).

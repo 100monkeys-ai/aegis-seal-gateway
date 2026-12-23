@@ -220,7 +220,11 @@ mod tests {
         ] {
             refused_at_once(&client, &url).await;
         }
-        assert_eq!(hits.load(Ordering::SeqCst), 0, "the loopback server was dialled");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "the loopback server was dialled"
+        );
     }
 
     #[tokio::test]
@@ -242,11 +246,17 @@ mod tests {
             "http://169.254.169.254/latest/meta-data/".to_string(),
             "http://10.0.0.5/openapi.json".to_string(),
         ] {
-            let outcome =
-                tokio::time::timeout(Duration::from_secs(3), client.get_json(&url)).await;
-            assert!(matches!(outcome, Ok(Err(_))), "{url} must be refused at once");
+            let outcome = tokio::time::timeout(Duration::from_secs(3), client.get_json(&url)).await;
+            assert!(
+                matches!(outcome, Ok(Err(_))),
+                "{url} must be refused at once"
+            );
         }
-        assert_eq!(hits.load(Ordering::SeqCst), 0, "the loopback server was dialled");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "the loopback server was dialled"
+        );
     }
 
     #[tokio::test]

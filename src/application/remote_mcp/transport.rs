@@ -520,7 +520,7 @@ mod tests {
             .expect("bind");
         let proxy = format!("http://{}", listener.local_addr().expect("addr"));
         let names = ["HTTP_PROXY", "http_proxy"];
-        let before: Vec<_> = names.iter().map(|name| std::env::var_os(name)).collect();
+        let before: Vec<_> = names.iter().map(std::env::var_os).collect();
         for name in names {
             std::env::set_var(name, &proxy);
         }

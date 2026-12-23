@@ -178,9 +178,9 @@ fn is_image_name_part(part: &str) -> bool {
     let word = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
     part.starts_with(word)
         && part.ends_with(word)
-        && part.split(word).all(|joint| {
-            matches!(joint, "" | "." | "_" | "__") || joint.chars().all(|c| c == '-')
-        })
+        && part
+            .split(word)
+            .all(|joint| matches!(joint, "" | "." | "_" | "__") || joint.chars().all(|c| c == '-'))
 }
 
 /// A letter, digit or '_', then up to 127 of those, '.' and '-'.

@@ -51,19 +51,12 @@ impl CliToolCredential {
 
     fn validate(&self) -> Result<(), GatewayError> {
         let Self::TenantSecret { path, field, env } = self;
-        let segment_ok = |s: &str| {
-            !s.is_empty()
-                && s != "."
-                && s != ".."
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        };
-        if path.split('/').any(|s| !segment_ok(s)) {
+        if path.split('/').any(|s| !is_path_segment(s)) {
             return Err(GatewayError::Validation(
                 "credential.TenantSecret.path must be one or more '/'-separated segments of letters, digits, '-', '_' and '.'".to_string(),
             ));
         }
-        if !segment_ok(field) {
+        if !is_path_segment(field) {
             return Err(GatewayError::Validation(
                 "credential.TenantSecret.field must be letters, digits, '-', '_' and '.'"
                     .to_string(),
@@ -113,6 +106,16 @@ impl EphemeralCliTool {
         }
         Ok(())
     }
+}
+
+/// One segment of a storage or secret path: letters, digits, '-', '_' and
+/// '.', never `.` or `..`, so a path built of such segments stays where it
+/// was built.
+pub(crate) fn is_path_segment(segment: &str) -> bool {
+    !matches!(segment, "" | "." | "..")
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// A DNS host name: dot-separated labels of ASCII letters, digits and '-',

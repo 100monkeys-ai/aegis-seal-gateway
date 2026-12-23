@@ -10,6 +10,7 @@ use tokio::process::Command;
 use crate::application::credential_resolver::{CredentialResolver, RegistryCredentials};
 use crate::application::egress_proxy_runner::{self, EgressPlan};
 use crate::application::semantic_gate::{SemanticDecision, SemanticGate};
+use crate::domain::cli_tool::is_path_segment;
 use crate::domain::{CredentialResolutionPath, EphemeralCliToolRepository, GatewayEvent};
 use crate::infrastructure::auth::IdentityKind;
 use crate::infrastructure::config::GatewayConfig;
@@ -78,6 +79,68 @@ pub struct CliFsalMount {
     pub remote_path: String,
 }
 
+impl CliFsalMount {
+    /// Hold the mount to the call's `tenant` (zaru ITEM-1524). Its values go
+    /// into the container CLI's comma-separated `--mount` option string, so
+    /// none may carry an option of its own.
+    ///
+    /// The export is the tenant's own volume,
+    /// `/aegis/volumes/{tenant}/{volume_id}`, the one path the orchestrator's
+    /// NFS server answers for it; a call that names any other is refused. The
+    /// mount point is `/workspace` or under it, as the orchestrator's own
+    /// mount policy has it.
+    fn confine(&mut self, tenant: Option<&str>) -> Result<(), GatewayError> {
+        let tenant = tenant
+            .filter(|tenant| is_path_segment(tenant))
+            .ok_or_else(|| {
+                GatewayError::Validation(
+                    "fsal_mounts need the tenant that owns their volumes".to_string(),
+                )
+            })?;
+        if !is_path_segment(&self.volume_id) {
+            return Err(GatewayError::Validation(
+                "fsal_mounts[].volume_id must be letters, digits, '-', '_' and '.'".to_string(),
+            ));
+        }
+        let export = format!("/aegis/volumes/{tenant}/{}", self.volume_id);
+        if self.remote_path.trim_end_matches('/') != export {
+            tracing::warn!(
+                tenant = %tenant,
+                volume_id = %self.volume_id,
+                requested = ?self.remote_path,
+                "rejecting CLI invocation: a mount's remote_path is not its tenant's volume"
+            );
+            return Err(GatewayError::Forbidden);
+        }
+        let mount_path = self
+            .mount_path
+            .strip_suffix('/')
+            .unwrap_or(&self.mount_path)
+            .to_string();
+        let in_workspace = mount_path == "/workspace"
+            || mount_path
+                .strip_prefix("/workspace/")
+                .is_some_and(|rest| rest.split('/').all(is_mount_segment));
+        if !in_workspace {
+            return Err(GatewayError::Validation(
+                "fsal_mounts[].mount_path must be /workspace or a path under it, with no '.' or '..' segment, comma, quote, '=', backslash or whitespace".to_string(),
+            ));
+        }
+        self.mount_path = mount_path;
+        self.remote_path = export;
+        Ok(())
+    }
+}
+
+/// Whether `segment` may stand in a mount point: a name, never `.` or `..`,
+/// with nothing the `--mount` option string reads as its own syntax.
+fn is_mount_segment(segment: &str) -> bool {
+    !matches!(segment, "" | "." | "..")
+        && !segment.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, ',' | '"' | '\'' | '=' | '\\')
+        })
+}
+
 impl CliEngine {
     pub fn new(
         cli_tools: Arc<dyn EphemeralCliToolRepository>,
@@ -106,7 +169,7 @@ impl CliEngine {
 
     pub async fn invoke(
         &self,
-        invocation: CliInvocation,
+        mut invocation: CliInvocation,
     ) -> Result<serde_json::Value, GatewayError> {
         // Tenant boundary enforcement (ADR-097 / ADR-100):
         // The authenticated tenant is the only source of truth. A
@@ -143,6 +206,9 @@ impl CliEngine {
             .as_deref()
             .map(str::trim)
             .filter(|tenant| !tenant.is_empty());
+        for mount in &mut invocation.fsal_mounts {
+            mount.confine(tenant)?;
+        }
         let tool = self
             .cli_tools
             .find_by_name(tenant, &invocation.tool_name)
@@ -1058,12 +1124,12 @@ mod tests {
                     volume_id: "vol-1".to_string(),
                     mount_path: "/workspace".to_string(),
                     read_only: false,
-                    remote_path: "/exec-1/vol-1".to_string(),
+                    remote_path: "/aegis/volumes/tenant-a/vol-1".to_string(),
                 }],
-                tenant_id: None,
+                tenant_id: Some("tenant-a".to_string()),
                 zaru_user_token: Some("user-token".to_string()),
                 allow_human_delegated_credentials: false,
-                authenticated_tenant: None,
+                authenticated_tenant: Some("tenant-a".to_string()),
                 authenticated_identity_kind: IdentityKind::Consumer,
                 sealed_credential: None,
             })
@@ -1103,7 +1169,10 @@ mod tests {
                 volume_id: "vol-1".to_string(),
                 mount_path: "/workspace".to_string(),
                 read_only: false,
-                remote_path: "/exec-1/vol-1".to_string(),
+                remote_path: format!(
+                    "/aegis/volumes/{}/vol-1",
+                    invocation_tenant.unwrap_or("tenant-a")
+                ),
             }],
             tenant_id: invocation_tenant.map(ToString::to_string),
             zaru_user_token: None,
@@ -1395,7 +1464,7 @@ esac
                     volume_id: "vol-1".to_string(),
                     mount_path: "/workspace".to_string(),
                     read_only: true,
-                    remote_path: "/exec-1/vol-1".to_string(),
+                    remote_path: "/aegis/volumes/tenant-a/vol-1".to_string(),
                 }],
                 tenant_id: Some("tenant-a".to_string()),
                 zaru_user_token: None,
@@ -1503,6 +1572,112 @@ esac
             "{err:?}"
         );
         assert!(!rig.ran());
+    }
+
+    // ── Mounts (zaru ITEM-1524) ──
+
+    fn mount(volume_id: &str, mount_path: &str, remote_path: &str) -> CliFsalMount {
+        CliFsalMount {
+            volume_id: volume_id.to_string(),
+            mount_path: mount_path.to_string(),
+            read_only: false,
+            remote_path: remote_path.to_string(),
+        }
+    }
+
+    /// A mount is written into the container CLI's `--mount` option string,
+    /// so a path that carries an option of its own, one outside `/workspace`
+    /// and one that is not the call's tenant's own volume are each refused
+    /// before anything runs. Red first: on trunk each reaches the container.
+    #[tokio::test]
+    async fn a_mount_that_is_not_the_calls_own_volume_is_refused_before_the_tool_runs() {
+        const OWN: &str = "/aegis/volumes/tenant-a/vol-1";
+        for (volume_id, mount_path, remote_path) in [
+            ("vol-1", "/workspace,volume-opt=device=:/", OWN),
+            ("vol-1", "/workspace/a\"b", OWN),
+            ("vol-1", "/workspace/a'b", OWN),
+            ("vol-1", "/workspace/a=b", OWN),
+            ("vol-1", "/workspace/a\0b", OWN),
+            ("vol-1", "/workspace/a b", OWN),
+            ("vol-1", "/workspace/a\nb", OWN),
+            ("vol-1", "/workspace/../etc", OWN),
+            ("vol-1", "/workspace//a", OWN),
+            ("vol-1", "/workspaces", OWN),
+            ("vol-1", "/etc", OWN),
+            ("vol-1", "workspace", OWN),
+            ("vol-1", "", OWN),
+            ("vol-1", "/workspace", "/aegis/volumes/tenant-b/vol-1"),
+            ("vol-1", "/workspace", "/aegis/volumes/tenant-a/vol-2"),
+            (
+                "vol-1",
+                "/workspace",
+                "/aegis/volumes/tenant-a/../tenant-b/vol-1",
+            ),
+            (
+                "vol-1",
+                "/workspace",
+                "/aegis/volumes/tenant-a/vol-1,volume-opt=o=addr=198.51.100.1",
+            ),
+            ("vol-1", "/workspace", "/"),
+            ("vol-1", "/workspace", ""),
+            (
+                "../tenant-b/vol-1",
+                "/workspace",
+                "/aegis/volumes/tenant-a/../tenant-b/vol-1",
+            ),
+            ("..", "/workspace", "/aegis/volumes/tenant-a/.."),
+        ] {
+            let rig = Rig::new(None).await;
+            let mut invocation = rig.invocation(None);
+            invocation.fsal_mounts = vec![mount(volume_id, mount_path, remote_path)];
+            let answer = rig.engine.invoke(invocation).await;
+            assert!(
+                matches!(
+                    answer,
+                    Err(GatewayError::Validation(_) | GatewayError::Forbidden)
+                ),
+                "{volume_id:?} at {mount_path:?} from {remote_path:?}: {answer:?}"
+            );
+            assert!(!rig.ran(), "{mount_path:?} from {remote_path:?} ran");
+        }
+    }
+
+    /// Every mount of a call is checked, not only its first.
+    #[tokio::test]
+    async fn one_refused_mount_refuses_the_call() {
+        let rig = Rig::new(None).await;
+        let mut invocation = rig.invocation(None);
+        invocation.fsal_mounts = vec![
+            mount("vol-1", "/workspace", "/aegis/volumes/tenant-a/vol-1"),
+            mount("vol-2", "/workspace/b", "/aegis/volumes/tenant-b/vol-2"),
+        ];
+        let answer = rig.engine.invoke(invocation).await;
+        assert!(matches!(answer, Err(GatewayError::Forbidden)), "{answer:?}");
+        assert!(!rig.ran());
+    }
+
+    #[tokio::test]
+    async fn the_calls_own_volumes_mount_under_the_workspace() {
+        let rig = Rig::new(None).await;
+        let mut invocation = rig.invocation(None);
+        invocation.fsal_mounts = vec![
+            mount("vol-1", "/workspace", "/aegis/volumes/tenant-a/vol-1"),
+            mount("vol-2", "/workspace/app/", "/aegis/volumes/tenant-a/vol-2"),
+        ];
+        rig.engine.invoke(invocation).await.expect("the tool runs");
+        let args = rig.read("args");
+        for (target, device) in [
+            ("/workspace", "/aegis/volumes/tenant-a/vol-1"),
+            ("/workspace/app", "/aegis/volumes/tenant-a/vol-2"),
+        ] {
+            assert!(
+                args.lines().any(|line| {
+                    line.contains(&format!(",dst={target},"))
+                        && line.ends_with(&format!(",volume-opt=device=:{device}"))
+                }),
+                "{device} is not mounted at {target}: {args}"
+            );
+        }
     }
 
     // ── Egress (ADR-167 D11.3) ──
@@ -2024,7 +2199,7 @@ esac
                     volume_id: "vol-1".to_string(),
                     mount_path: "/workspace".to_string(),
                     read_only: false,
-                    remote_path: format!("/{execution_id}/vol-1"),
+                    remote_path: format!("/aegis/volumes/{tenant}/vol-1"),
                 }],
                 tenant_id: Some(tenant.to_string()),
                 zaru_user_token: None,

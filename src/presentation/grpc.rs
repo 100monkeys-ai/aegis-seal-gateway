@@ -1191,7 +1191,7 @@ mod invocation_tests {
                     volume_id: "vol-1".to_string(),
                     mount_path: "/workspace".to_string(),
                     read_only: true,
-                    remote_path: "/exec-1/vol-1".to_string(),
+                    remote_path: "/aegis/volumes/tenant-a/vol-1".to_string(),
                 }],
                 tenant_id: "tenant-a".to_string(),
                 sealed_credential: Some(proto::SealedCredential {
@@ -1290,7 +1290,7 @@ mod invocation_tests {
                 volume_id: "vol-1".to_string(),
                 mount_path: "/workspace".to_string(),
                 read_only: true,
-                remote_path: "/exec-1/vol-1".to_string(),
+                remote_path: "/aegis/volumes/tenant-a/vol-1".to_string(),
             }],
             tenant_id: "tenant-a".to_string(),
             security_context: security_context.to_string(),

@@ -7,7 +7,9 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::application::credential_resolver::{CredentialResolver, RegistryCredentials};
+use crate::application::credential_resolver::{
+    CredentialResolver, CredentialScope, RegistryCredentials,
+};
 use crate::application::egress_proxy_runner::{self, EgressPlan};
 use crate::application::semantic_gate::{SemanticDecision, SemanticGate};
 use crate::domain::cli_tool::is_path_segment;
@@ -257,12 +259,15 @@ impl CliEngine {
             let target_service = credential_path_target_service(path);
             let creds = match self
                 .credential_resolver
-                .resolve_registry_credentials_for_execution(
+                .resolve_registry_credentials(
                     path,
                     invocation.zaru_user_token.as_deref(),
                     invocation.allow_human_delegated_credentials,
-                    invocation.tenant_id.as_deref(),
-                    Some(invocation.execution_id.as_str()),
+                    CredentialScope {
+                        tenant: invocation.tenant_id.as_deref(),
+                        owner: tool.tenant_id.as_deref(),
+                        execution_id: Some(invocation.execution_id.as_str()),
+                    },
                 )
                 .await
             {
@@ -2111,11 +2116,11 @@ mod registry_auth_tests {
         };
         let router = Router::new()
             .route(
-                "/v1/secret/data/registry/tenant-a",
+                "/v1/secret/data/tenant-tenant-a/registry/tenant-a",
                 secret("user-a", "pw-a"),
             )
             .route(
-                "/v1/secret/data/registry/tenant-b",
+                "/v1/secret/data/tenant-tenant-b/registry/tenant-b",
                 secret("user-b", "pw-b"),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

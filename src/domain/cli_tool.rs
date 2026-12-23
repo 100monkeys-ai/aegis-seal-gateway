@@ -79,6 +79,9 @@ impl EphemeralCliTool {
         if let Some(credential) = &self.credential {
             credential.validate()?;
         }
+        if let Some(path) = &self.registry_credential_path {
+            path.validate()?;
+        }
         if let Some(host) = self.egress_hosts.iter().find(|host| !is_host_name(host)) {
             return Err(GatewayError::Validation(format!(
                 "EphemeralCliTool.egress_hosts: '{host}' is not a host name; give a name such as api.cloudflare.com, with no scheme, port or path"

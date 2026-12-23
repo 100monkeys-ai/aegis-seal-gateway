@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use uuid::Uuid;
 
+use crate::domain::cli_tool::is_path_segment;
 use crate::infrastructure::errors::GatewayError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -66,6 +67,7 @@ impl ApiSpec {
                 "ApiSpec.operations cannot be empty".to_string(),
             ));
         }
+        credential_path.validate()?;
 
         Ok(Self {
             id: ApiSpecId::new(),
@@ -114,4 +116,39 @@ pub enum CredentialResolutionPath {
         /// orchestrator domain types.
         provider: String,
     },
+}
+
+impl CredentialResolutionPath {
+    /// The places in OpenBao it names stay where they are read from (zaru
+    /// ITEM-1526): each is one or more '/'-separated names, with no `.` or
+    /// `..` segment and nothing a URL reads as its own syntax. Checked where
+    /// a registration is made and again before each read.
+    pub fn validate(&self) -> Result<(), GatewayError> {
+        match self {
+            Self::SystemJit {
+                openbao_engine_path: engine,
+                role,
+            }
+            | Self::Auto {
+                system_jit_openbao_engine_path: engine,
+                system_jit_role: role,
+                ..
+            } => {
+                check_openbao_path("openbao_engine_path", engine)?;
+                check_openbao_path("role", role)
+            }
+            Self::StaticRef(reference) => check_openbao_path("StaticRef key", &reference.key),
+            Self::HumanDelegated { .. } | Self::UserBound { .. } => Ok(()),
+        }
+    }
+}
+
+fn check_openbao_path(what: &str, path: &str) -> Result<(), GatewayError> {
+    if path.trim_matches('/').split('/').all(is_path_segment) {
+        Ok(())
+    } else {
+        Err(GatewayError::Validation(format!(
+            "credential path: {what} must be one or more '/'-separated segments of letters, digits, '-', '_' and '.'"
+        )))
+    }
 }

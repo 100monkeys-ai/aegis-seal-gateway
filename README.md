@@ -154,7 +154,9 @@ spec:
   (required for `SystemJit`/`StaticRef` credential paths)
 - `SEAL_GATEWAY_OPENBAO_TOKEN`
   (required for `SystemJit`/`StaticRef` credential paths)
-- `SEAL_GATEWAY_OPENBAO_KV_MOUNT` (default: `secret`)
+- `SEAL_GATEWAY_OPENBAO_KV_MOUNT` (default: `secret`) — a tenant's `StaticRef`
+  key is read here under `tenant-<tenant>/`; a global registration's is read as
+  it stands
 - `SEAL_GATEWAY_KEYCLOAK_TOKEN_EXCHANGE_URL`
   (required for `HumanDelegated` credential path)
 - `SEAL_GATEWAY_KEYCLOAK_CLIENT_ID`

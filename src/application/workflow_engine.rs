@@ -5,7 +5,7 @@ use std::time::Instant;
 use handlebars::Handlebars;
 use serde_json::{json, Value};
 
-use crate::application::credential_resolver::CredentialResolver;
+use crate::application::credential_resolver::{CredentialResolver, CredentialScope};
 use crate::domain::{
     ApiSpecRepository, CredentialResolutionPath, GatewayEvent, StepErrorPolicy, ToolWorkflow,
     ToolWorkflowRepository, WorkflowId,
@@ -110,11 +110,14 @@ impl WorkflowEngine {
         let target_service = target_service_from_credential_path(&resolved_credential_path);
         let credential_headers = match self
             .credential_resolver
-            .resolve_for_execution(
+            .resolve(
                 &resolved_credential_path,
                 zaru_user_token,
-                tenant_id,
-                Some(execution_id),
+                CredentialScope {
+                    tenant: tenant_id,
+                    owner: spec.tenant_id.as_deref(),
+                    execution_id: Some(execution_id),
+                },
             )
             .await
         {

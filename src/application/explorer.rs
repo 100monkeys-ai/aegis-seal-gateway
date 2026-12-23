@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::application::credential_resolver::CredentialResolver;
+use crate::application::credential_resolver::{CredentialResolver, CredentialScope};
 use crate::domain::{ApiSpecId, ApiSpecRepository, GatewayEvent};
 use crate::infrastructure::errors::GatewayError;
 use crate::infrastructure::http_client::HttpClient;
@@ -55,7 +55,7 @@ impl ExplorerService {
     /// decides: its tenant's own or a global one; with no tenant, a global
     /// one only. Another tenant's spec is answered as absent, so an id
     /// reveals nothing across tenants. The credential resolves in the same
-    /// tenant.
+    /// tenant, a static one in the spec's own.
     pub async fn explore(
         &self,
         req: ApiExplorerRequest,
@@ -91,7 +91,15 @@ impl ExplorerService {
 
         let headers = match self
             .credential_resolver
-            .resolve(&spec.credential_path, zaru_user_token, tenant_id)
+            .resolve(
+                &spec.credential_path,
+                zaru_user_token,
+                CredentialScope {
+                    tenant: tenant_id,
+                    owner: spec.tenant_id.as_deref(),
+                    execution_id: None,
+                },
+            )
             .await
         {
             Ok(headers) => {

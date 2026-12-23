@@ -58,12 +58,27 @@ impl Drop for Gateway {
 
 impl Gateway {
     async fn new() -> Self {
+        Self::with(|_| {}).await
+    }
+
+    /// A gateway that reads credentials from the OpenBao at `addr`.
+    async fn with_openbao(addr: String) -> Self {
+        Self::with(|config| {
+            config.openbao_addr = Some(addr);
+            config.openbao_token = Some("openbao-test-token".to_string());
+        })
+        .await
+    }
+
+    async fn with(
+        configure: impl FnOnce(&mut crate::infrastructure::config::GatewayConfig),
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("gw-tenant-scope-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let url = format!("sqlite://{}", dir.join("gateway.db").display());
-        let (state, _jti) = build_state(gateway_config_trusting_test_keys(&url))
-            .await
-            .expect("build state");
+        let mut config = gateway_config_trusting_test_keys(&url);
+        configure(&mut config);
+        let (state, _jti) = build_state(config).await.expect("build state");
         Self {
             app: build_http_router(state.clone()),
             state,
@@ -808,6 +823,145 @@ async fn http_explorer_reaches_only_the_callers_tenants_spec() {
         StatusCode::NOT_FOUND,
         "POST /v1/explorer on its own spec as tenant-a must reach it: {value}"
     );
+}
+
+/// A stand-in OpenBao that records the path of each request and answers a
+/// child token and a credential to any; its base URL and the paths.
+async fn recording_openbao() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = paths.clone();
+    let router = Router::new().fallback(move |uri: axum::http::Uri| {
+        let seen = seen.clone();
+        async move {
+            seen.lock().expect("paths").push(uri.path().to_string());
+            axum::Json(json!({
+                "auth": {"client_token": "child-token"},
+                "data": {"data": {"token": "a-token"}},
+            }))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}"), paths)
+}
+
+fn explorer_body(spec_id: &str) -> Value {
+    json!({
+        "execution_id": "exec-item-1526",
+        "api_spec_id": spec_id,
+        "operation_id": "getX",
+        "parameters": {},
+        "fields": [],
+        "include_hateoas_hints": false,
+    })
+}
+
+/// zaru ITEM-1526: a static credential is read under the prefix of the tenant
+/// that registered it, whatever its key names, and a global registration's
+/// under its own key, whoever calls. Red first: on trunk a tenant's key is
+/// read as it stands, so it reads any tenant's secret.
+#[tokio::test]
+async fn a_tenants_static_credential_is_read_under_its_own_prefix() {
+    let (openbao, paths) = recording_openbao().await;
+    let gw = Gateway::with_openbao(openbao).await;
+    for (owner, key, read) in [
+        (A, "team/api", "/v1/secret/data/tenant-tenant-a/team/api"),
+        (
+            A,
+            "tenant-tenant-b/api",
+            "/v1/secret/data/tenant-tenant-a/tenant-tenant-b/api",
+        ),
+        (SYSTEM, "shared/api", "/v1/secret/data/shared/api"),
+    ] {
+        let mut spec = spec_body(&format!("static-{}", key.replace('/', "-")));
+        spec["credential_path"] = json!({"StaticRef": {"key": key}});
+        let registered = gw.ok(Method::POST, "/v1/specs", owner, Some(spec)).await;
+        let id = registered["id"].as_str().expect("spec id");
+        paths.lock().expect("paths").clear();
+        // The API itself is not there to answer; the credential is read first.
+        let _ = gw
+            .call(Method::POST, "/v1/explorer", A, Some(explorer_body(id)))
+            .await;
+        assert_eq!(*paths.lock().expect("paths"), [read], "{owner:?} {key}");
+    }
+}
+
+/// Credential paths that leave the place they are read from, or carry what a
+/// URL reads as its own syntax.
+fn climbing_credential_paths() -> Vec<Value> {
+    let mut paths = Vec::new();
+    for path in [
+        "../tenant-tenant-b/api",
+        "team/../../tenant-tenant-b/api",
+        "team/..",
+        "./team",
+        "team//api",
+        "%2e%2e/tenant-tenant-b/api",
+        "team/api?version=1",
+        "team/api#x",
+        "team\\..\\api",
+        "",
+    ] {
+        paths.push(json!({"StaticRef": {"key": path}}));
+        paths.push(json!({"SystemJit": {"openbao_engine_path": path, "role": "r"}}));
+        paths.push(json!({"SystemJit": {"openbao_engine_path": "aws", "role": path}}));
+        paths.push(json!({"Auto": {
+            "system_jit_openbao_engine_path": path,
+            "system_jit_role": "r",
+            "target_service": "t",
+        }}));
+    }
+    paths
+}
+
+/// zaru ITEM-1526: a credential path that climbs does not register, on a spec
+/// or on a CLI tool.
+#[tokio::test]
+async fn a_climbing_credential_path_does_not_register() {
+    let gw = Gateway::new().await;
+    for path in climbing_credential_paths() {
+        let mut spec = spec_body("climbing");
+        spec["credential_path"] = path.clone();
+        let (status, value) = gw.call(Method::POST, "/v1/specs", A, Some(spec)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "spec {path}: {value}");
+
+        let mut tool = cli_tool_body("climbing", "example/tool:1");
+        tool["registry_credential_path"] = path.clone();
+        let (status, value) = gw.call(Method::POST, "/v1/cli-tools", A, Some(tool)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "cli tool {path}: {value}");
+    }
+}
+
+/// zaru ITEM-1526: one stored before it was checked is refused when it is
+/// used, and OpenBao is asked for nothing.
+#[tokio::test]
+async fn a_stored_climbing_credential_path_is_refused_before_openbao_is_asked() {
+    let (openbao, paths) = recording_openbao().await;
+    let gw = Gateway::with_openbao(openbao).await;
+    let id = gw.spec("stored", A).await;
+    let stored = gw
+        .state
+        .specs
+        .find_by_id(crate::domain::ApiSpecId(id.parse().expect("uuid")))
+        .await
+        .expect("read")
+        .expect("registered");
+    for path in climbing_credential_paths() {
+        let mut spec = stored.clone();
+        spec.credential_path = serde_json::from_value(path.clone()).expect("credential path");
+        gw.state.specs.save(spec).await.expect("stored");
+        let (status, value) = gw
+            .call(Method::POST, "/v1/explorer", A, Some(explorer_body(&id)))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {value}");
+        let asked = paths.lock().expect("paths").clone();
+        assert!(asked.is_empty(), "{path}: {asked:?}");
+    }
 }
 
 /// Every deletion of a registration is audited, as its registration is,

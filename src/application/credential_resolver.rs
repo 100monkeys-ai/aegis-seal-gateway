@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
+use crate::domain::cli_tool::is_path_segment;
 use crate::domain::{CredentialRef, CredentialResolutionPath, SensitiveString};
 use crate::infrastructure::config::GatewayConfig;
 use crate::infrastructure::errors::{GatewayError, RefusalCode};
@@ -54,6 +55,19 @@ struct KeycloakTokenExchangeResponse {
     access_token: String,
 }
 
+/// Whose credential a call reads.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CredentialScope<'a> {
+    /// The tenant the call acts for.
+    pub tenant: Option<&'a str>,
+    /// The tenant that owns the registration naming the credential; `None`
+    /// for a global one.
+    pub owner: Option<&'a str>,
+    /// The execution the call is of, which a SystemJit credential's child
+    /// token names (aegis-architecture ITEM-67).
+    pub execution_id: Option<&'a str>,
+}
+
 impl CredentialResolver {
     pub fn new(config: GatewayConfig) -> Self {
         Self {
@@ -62,33 +76,24 @@ impl CredentialResolver {
         }
     }
 
+    /// The headers `path` names a credential for, read for `scope`. A path
+    /// that climbs is refused before anything is asked for it: a stored
+    /// registration may predate the check it registers under (zaru
+    /// ITEM-1526).
     pub async fn resolve(
         &self,
         path: &CredentialResolutionPath,
         zaru_user_token: Option<&str>,
-        tenant_id: Option<&str>,
+        scope: CredentialScope<'_>,
     ) -> Result<Vec<(String, SensitiveString)>, GatewayError> {
-        self.resolve_for_execution(path, zaru_user_token, tenant_id, None)
-            .await
-    }
-
-    /// [`Self::resolve`] for the execution `execution_id`, which a SystemJit
-    /// credential's child token names (aegis-architecture ITEM-67).
-    pub async fn resolve_for_execution(
-        &self,
-        path: &CredentialResolutionPath,
-        zaru_user_token: Option<&str>,
-        tenant_id: Option<&str>,
-        execution_id: Option<&str>,
-    ) -> Result<Vec<(String, SensitiveString)>, GatewayError> {
+        path.validate()?;
         match path {
             CredentialResolutionPath::SystemJit {
                 openbao_engine_path,
                 role,
             } => {
-                let scoped_path = tenant_scoped_engine_path(openbao_engine_path, tenant_id);
-                self.resolve_system_jit(&scoped_path, role, tenant_id, execution_id)
-                    .await
+                let scoped_path = tenant_scoped_path(openbao_engine_path, scope.tenant)?;
+                self.resolve_system_jit(&scoped_path, role, scope).await
             }
             CredentialResolutionPath::HumanDelegated { target_service } => {
                 self.resolve_human_delegated(target_service, zaru_user_token)
@@ -104,13 +109,13 @@ impl CredentialResolver {
                         .await
                 } else {
                     let scoped_path =
-                        tenant_scoped_engine_path(system_jit_openbao_engine_path, tenant_id);
-                    self.resolve_system_jit(&scoped_path, system_jit_role, tenant_id, execution_id)
+                        tenant_scoped_path(system_jit_openbao_engine_path, scope.tenant)?;
+                    self.resolve_system_jit(&scoped_path, system_jit_role, scope)
                         .await
                 }
             }
             CredentialResolutionPath::StaticRef(reference) => {
-                self.resolve_static_ref(&reference.key).await
+                self.resolve_static_ref(&reference.key, scope).await
             }
             CredentialResolutionPath::UserBound { provider } => {
                 Err(credential_binding_required(provider))
@@ -122,11 +127,10 @@ impl CredentialResolver {
         &self,
         openbao_engine_path: &str,
         role: &str,
-        tenant_id: Option<&str>,
-        execution_id: Option<&str>,
+        scope: CredentialScope<'_>,
     ) -> Result<Vec<(String, SensitiveString)>, GatewayError> {
         let data = self
-            .system_jit_data(openbao_engine_path, role, tenant_id, execution_id)
+            .system_jit_data(openbao_engine_path, role, scope)
             .await?;
         let token = data
             .get("token")
@@ -153,8 +157,7 @@ impl CredentialResolver {
         &self,
         openbao_engine_path: &str,
         role: &str,
-        tenant_id: Option<&str>,
-        execution_id: Option<&str>,
+        scope: CredentialScope<'_>,
     ) -> Result<HashMap<String, String>, GatewayError> {
         let openbao_addr = self.config.openbao_addr.as_deref().ok_or_else(|| {
             GatewayError::Internal("SEAL_GATEWAY_OPENBAO_ADDR is required".to_string())
@@ -163,24 +166,18 @@ impl CredentialResolver {
             GatewayError::Internal("SEAL_GATEWAY_OPENBAO_TOKEN is required".to_string())
         })?;
 
-        if openbao_engine_path.trim().is_empty() || role.trim().is_empty() {
-            return Err(GatewayError::Validation(
-                "SystemJit requires non-empty openbao_engine_path and role".to_string(),
-            ));
-        }
-
         let mut meta = serde_json::Map::new();
         meta.insert(
             "issued_by".to_string(),
             serde_json::Value::String("aegis-seal-gateway".to_string()),
         );
-        if let Some(tenant) = tenant_id.filter(|t| !t.trim().is_empty()) {
+        if let Some(tenant) = scope.tenant.filter(|t| !t.trim().is_empty()) {
             meta.insert(
                 "tenant".to_string(),
                 serde_json::Value::String(tenant.to_string()),
             );
         }
-        if let Some(execution) = execution_id.filter(|e| !e.trim().is_empty()) {
+        if let Some(execution) = scope.execution_id.filter(|e| !e.trim().is_empty()) {
             meta.insert(
                 "execution_id".to_string(),
                 serde_json::Value::String(execution.to_string()),
@@ -257,8 +254,9 @@ impl CredentialResolver {
     async fn resolve_static_ref(
         &self,
         key: &str,
+        scope: CredentialScope<'_>,
     ) -> Result<Vec<(String, SensitiveString)>, GatewayError> {
-        let fields = self.fetch_kv_fields(key).await?;
+        let fields = self.fetch_kv_fields(key, scope).await?;
         let token = fields
             .get("token")
             .cloned()
@@ -275,50 +273,27 @@ impl CredentialResolver {
         )])
     }
 
+    /// [`Self::resolve`], for the login of a private registry.
     pub async fn resolve_registry_credentials(
         &self,
         path: &CredentialResolutionPath,
         zaru_user_token: Option<&str>,
         allow_human_delegated_credentials: bool,
-        tenant_id: Option<&str>,
+        scope: CredentialScope<'_>,
     ) -> Result<RegistryCredentials, GatewayError> {
-        self.resolve_registry_credentials_for_execution(
-            path,
-            zaru_user_token,
-            allow_human_delegated_credentials,
-            tenant_id,
-            None,
-        )
-        .await
-    }
-
-    /// [`Self::resolve_registry_credentials`] for the execution
-    /// `execution_id` (aegis-architecture ITEM-67).
-    pub async fn resolve_registry_credentials_for_execution(
-        &self,
-        path: &CredentialResolutionPath,
-        zaru_user_token: Option<&str>,
-        allow_human_delegated_credentials: bool,
-        tenant_id: Option<&str>,
-        execution_id: Option<&str>,
-    ) -> Result<RegistryCredentials, GatewayError> {
+        path.validate()?;
         match path {
             CredentialResolutionPath::StaticRef(reference) => {
-                self.resolve_registry_credentials_from_static_ref(reference)
+                self.resolve_registry_credentials_from_static_ref(reference, scope)
                     .await
             }
             CredentialResolutionPath::SystemJit {
                 openbao_engine_path,
                 role,
             } => {
-                let scoped_path = tenant_scoped_engine_path(openbao_engine_path, tenant_id);
-                self.resolve_registry_credentials_from_system_jit(
-                    &scoped_path,
-                    role,
-                    tenant_id,
-                    execution_id,
-                )
-                .await
+                let scoped_path = tenant_scoped_path(openbao_engine_path, scope.tenant)?;
+                self.resolve_registry_credentials_from_system_jit(&scoped_path, role, scope)
+                    .await
             }
             CredentialResolutionPath::HumanDelegated { target_service } => {
                 if !allow_human_delegated_credentials {
@@ -382,12 +357,11 @@ impl CredentialResolver {
                     })
                 } else {
                     let scoped_path =
-                        tenant_scoped_engine_path(system_jit_openbao_engine_path, tenant_id);
+                        tenant_scoped_path(system_jit_openbao_engine_path, scope.tenant)?;
                     self.resolve_registry_credentials_from_system_jit(
                         &scoped_path,
                         system_jit_role,
-                        tenant_id,
-                        execution_id,
+                        scope,
                     )
                     .await
                 }
@@ -401,8 +375,9 @@ impl CredentialResolver {
     async fn resolve_registry_credentials_from_static_ref(
         &self,
         reference: &CredentialRef,
+        scope: CredentialScope<'_>,
     ) -> Result<RegistryCredentials, GatewayError> {
-        let fields = self.fetch_kv_fields(&reference.key).await?;
+        let fields = self.fetch_kv_fields(&reference.key, scope).await?;
         self.registry_credentials_from_map(&fields, Some("index.docker.io"))
     }
 
@@ -410,11 +385,10 @@ impl CredentialResolver {
         &self,
         openbao_engine_path: &str,
         role: &str,
-        tenant_id: Option<&str>,
-        execution_id: Option<&str>,
+        scope: CredentialScope<'_>,
     ) -> Result<RegistryCredentials, GatewayError> {
         let data = self
-            .system_jit_data(openbao_engine_path, role, tenant_id, execution_id)
+            .system_jit_data(openbao_engine_path, role, scope)
             .await?;
         self.registry_credentials_from_map(&data, None)
     }
@@ -460,12 +434,15 @@ impl CredentialResolver {
         })
     }
 
-    async fn fetch_kv_fields(&self, key: &str) -> Result<HashMap<String, String>, GatewayError> {
-        if key.trim().is_empty() {
-            return Err(GatewayError::Validation(
-                "StaticRef key cannot be empty".to_string(),
-            ));
-        }
+    /// The fields of a static credential. A tenant's registration reads under
+    /// that tenant's prefix, whatever its key names; a global registration's
+    /// key is the system's own, for every caller (zaru ITEM-1526).
+    async fn fetch_kv_fields(
+        &self,
+        key: &str,
+        scope: CredentialScope<'_>,
+    ) -> Result<HashMap<String, String>, GatewayError> {
+        let key = tenant_scoped_path(key, scope.owner)?;
         let openbao_addr = self.config.openbao_addr.as_deref().ok_or_else(|| {
             GatewayError::Internal("SEAL_GATEWAY_OPENBAO_ADDR is required".to_string())
         })?;
@@ -477,7 +454,7 @@ impl CredentialResolver {
             "{}/v1/{}/data/{}",
             openbao_addr.trim_end_matches('/'),
             self.config.openbao_kv_mount.trim_matches('/'),
-            key.trim_matches('/')
+            key
         );
 
         let response = self
@@ -597,17 +574,20 @@ fn credential_binding_required(provider: &str) -> GatewayError {
     )
 }
 
-/// Prefix an OpenBao engine path with `tenant-{slug}/` when a tenant slug is provided.
+/// `path` in OpenBao under `tenant-{slug}/` when a tenant slug is given.
 ///
-/// For example, `aws/creds/my-role` under tenant `acme` becomes
-/// `tenant-acme/aws/creds/my-role`. System-level calls (tenant_id = None)
-/// use the engine path as-is.
-fn tenant_scoped_engine_path(engine_path: &str, tenant_id: Option<&str>) -> String {
-    match tenant_id {
-        Some(slug) if !slug.trim().is_empty() => {
-            format!("tenant-{}/{}", slug.trim(), engine_path.trim_matches('/'))
-        }
-        _ => engine_path.to_string(),
+/// For example, the engine `aws` under tenant `acme` is `tenant-acme/aws`.
+/// System-level reads (no tenant) use the path as it is. The slug is one path
+/// segment, so it cannot name a place outside its own prefix; the path's own
+/// segments are checked by [`CredentialResolutionPath::validate`].
+fn tenant_scoped_path(path: &str, tenant: Option<&str>) -> Result<String, GatewayError> {
+    let path = path.trim_matches('/');
+    match tenant.map(str::trim).filter(|slug| !slug.is_empty()) {
+        Some(slug) if is_path_segment(slug) => Ok(format!("tenant-{slug}/{path}")),
+        Some(_) => Err(GatewayError::Validation(
+            "the tenant is not one a credential path can be read under".to_string(),
+        )),
+        None => Ok(path.to_string()),
     }
 }
 
@@ -662,6 +642,15 @@ mod tests {
         CredentialResolver::new(config)
     }
 
+    /// A call for `tenant` of that tenant's own registration.
+    fn scope_of(tenant: &str) -> CredentialScope<'_> {
+        CredentialScope {
+            tenant: Some(tenant),
+            owner: Some(tenant),
+            execution_id: None,
+        }
+    }
+
     /// A JWT-shaped user token; only its shape matters here.
     fn user_token() -> String {
         use base64::Engine as _;
@@ -685,7 +674,7 @@ mod tests {
         let token = user_token();
 
         let result = resolver
-            .resolve(&path, Some(&token), Some("tenant-a"))
+            .resolve(&path, Some(&token), scope_of("tenant-a"))
             .await;
 
         match result {
@@ -710,7 +699,7 @@ mod tests {
         };
         let token = user_token();
         let result = resolver
-            .resolve_registry_credentials(&path, Some(&token), true, Some("tenant-a"))
+            .resolve_registry_credentials(&path, Some(&token), true, scope_of("tenant-a"))
             .await;
         assert!(
             matches!(
@@ -737,7 +726,10 @@ mod tests {
         let path = CredentialResolutionPath::StaticRef(CredentialRef {
             key: "team/api".to_string(),
         });
-        let headers = resolver.resolve(&path, None, None).await.expect("resolved");
+        let headers = resolver
+            .resolve(&path, None, CredentialScope::default())
+            .await
+            .expect("resolved");
         assert_eq!(headers.len(), 1);
         assert_eq!(headers[0].0, "Authorization");
         assert_eq!(headers[0].1.expose(), "Bearer static-token");
@@ -799,7 +791,7 @@ mod tests {
             role: "deployer".to_string(),
         };
         let headers = resolver
-            .resolve(&path, None, Some("tenant-a"))
+            .resolve(&path, None, scope_of("tenant-a"))
             .await
             .expect("the credential is read with the child token");
         assert_eq!(headers[0].1.expose(), "Bearer jit-token");
@@ -822,7 +814,14 @@ mod tests {
             role: "deployer".to_string(),
         };
         resolver
-            .resolve_for_execution(&path, None, Some("tenant-a"), Some("exec-67"))
+            .resolve(
+                &path,
+                None,
+                CredentialScope {
+                    execution_id: Some("exec-67"),
+                    ..scope_of("tenant-a")
+                },
+            )
             .await
             .expect("resolved");
         let created = created.lock().unwrap().clone();
@@ -839,7 +838,7 @@ mod tests {
         };
         let token = user_token();
         let headers = resolver
-            .resolve(&path, Some(&token), None)
+            .resolve(&path, Some(&token), CredentialScope::default())
             .await
             .expect("exchanged");
         assert_eq!(headers[0].1.expose(), "Bearer exchanged-token");

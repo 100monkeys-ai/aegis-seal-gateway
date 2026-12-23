@@ -110,7 +110,12 @@ impl WorkflowEngine {
         let target_service = target_service_from_credential_path(&resolved_credential_path);
         let credential_headers = match self
             .credential_resolver
-            .resolve(&resolved_credential_path, zaru_user_token, tenant_id)
+            .resolve_for_execution(
+                &resolved_credential_path,
+                zaru_user_token,
+                tenant_id,
+                Some(execution_id),
+            )
             .await
         {
             Ok(headers) => {

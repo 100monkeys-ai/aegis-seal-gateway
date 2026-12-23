@@ -186,11 +186,12 @@ impl CliEngine {
             let target_service = credential_path_target_service(path);
             let creds = match self
                 .credential_resolver
-                .resolve_registry_credentials(
+                .resolve_registry_credentials_for_execution(
                     path,
                     invocation.zaru_user_token.as_deref(),
                     invocation.allow_human_delegated_credentials,
                     invocation.tenant_id.as_deref(),
+                    Some(invocation.execution_id.as_str()),
                 )
                 .await
             {

@@ -34,6 +34,22 @@ struct OpenBaoKvInner {
 }
 
 #[derive(Debug, Deserialize)]
+struct OpenBaoTokenCreateResponse {
+    auth: Option<OpenBaoTokenAuth>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenBaoTokenAuth {
+    client_token: String,
+}
+
+/// How long a SystemJit child token, and so every lease read with it, lives
+/// (aegis-architecture ITEM-67): an hour, a SEAL security token's own
+/// lifetime, so no credential outlives the session that asked for it. A run's
+/// own expiry replaces it once calls carry an act token (ADR-167 D3).
+pub const SYSTEM_JIT_TOKEN_TTL_SECS: u64 = 3600;
+
+#[derive(Debug, Deserialize)]
 struct KeycloakTokenExchangeResponse {
     access_token: String,
 }
@@ -52,13 +68,27 @@ impl CredentialResolver {
         zaru_user_token: Option<&str>,
         tenant_id: Option<&str>,
     ) -> Result<Vec<(String, SensitiveString)>, GatewayError> {
+        self.resolve_for_execution(path, zaru_user_token, tenant_id, None)
+            .await
+    }
+
+    /// [`Self::resolve`] for the execution `execution_id`, which a SystemJit
+    /// credential's child token names (aegis-architecture ITEM-67).
+    pub async fn resolve_for_execution(
+        &self,
+        path: &CredentialResolutionPath,
+        zaru_user_token: Option<&str>,
+        tenant_id: Option<&str>,
+        execution_id: Option<&str>,
+    ) -> Result<Vec<(String, SensitiveString)>, GatewayError> {
         match path {
             CredentialResolutionPath::SystemJit {
                 openbao_engine_path,
                 role,
             } => {
                 let scoped_path = tenant_scoped_engine_path(openbao_engine_path, tenant_id);
-                self.resolve_system_jit(&scoped_path, role).await
+                self.resolve_system_jit(&scoped_path, role, tenant_id, execution_id)
+                    .await
             }
             CredentialResolutionPath::HumanDelegated { target_service } => {
                 self.resolve_human_delegated(target_service, zaru_user_token)
@@ -75,7 +105,8 @@ impl CredentialResolver {
                 } else {
                     let scoped_path =
                         tenant_scoped_engine_path(system_jit_openbao_engine_path, tenant_id);
-                    self.resolve_system_jit(&scoped_path, system_jit_role).await
+                    self.resolve_system_jit(&scoped_path, system_jit_role, tenant_id, execution_id)
+                        .await
                 }
             }
             CredentialResolutionPath::StaticRef(reference) => {
@@ -91,7 +122,40 @@ impl CredentialResolver {
         &self,
         openbao_engine_path: &str,
         role: &str,
+        tenant_id: Option<&str>,
+        execution_id: Option<&str>,
     ) -> Result<Vec<(String, SensitiveString)>, GatewayError> {
+        let data = self
+            .system_jit_data(openbao_engine_path, role, tenant_id, execution_id)
+            .await?;
+        let token = data
+            .get("token")
+            .or_else(|| data.get("password"))
+            .ok_or_else(|| {
+                GatewayError::Serialization(
+                    "OpenBao JIT response missing token/password field".to_string(),
+                )
+            })?;
+
+        Ok(vec![(
+            "Authorization".to_string(),
+            SensitiveString::new(format!("Bearer {token}")),
+        )])
+    }
+
+    /// Read a SystemJit credential (ADR-053 Pillar 5; DEC-53 CLAUSE-580) with
+    /// a child of the gateway's token minted for this call
+    /// (aegis-architecture ITEM-67). The child names the execution and tenant
+    /// in its `meta`, lives [`SYSTEM_JIT_TOKEN_TTL_SECS`] and is not
+    /// renewable, so OpenBao revokes the credential's lease when it expires.
+    /// The gateway's own token never reads a credential.
+    async fn system_jit_data(
+        &self,
+        openbao_engine_path: &str,
+        role: &str,
+        tenant_id: Option<&str>,
+        execution_id: Option<&str>,
+    ) -> Result<HashMap<String, String>, GatewayError> {
         let openbao_addr = self.config.openbao_addr.as_deref().ok_or_else(|| {
             GatewayError::Internal("SEAL_GATEWAY_OPENBAO_ADDR is required".to_string())
         })?;
@@ -105,6 +169,61 @@ impl CredentialResolver {
             ));
         }
 
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "issued_by".to_string(),
+            serde_json::Value::String("aegis-seal-gateway".to_string()),
+        );
+        if let Some(tenant) = tenant_id.filter(|t| !t.trim().is_empty()) {
+            meta.insert(
+                "tenant".to_string(),
+                serde_json::Value::String(tenant.to_string()),
+            );
+        }
+        if let Some(execution) = execution_id.filter(|e| !e.trim().is_empty()) {
+            meta.insert(
+                "execution_id".to_string(),
+                serde_json::Value::String(execution.to_string()),
+            );
+        }
+        let ttl = format!("{SYSTEM_JIT_TOKEN_TTL_SECS}s");
+        let created = self
+            .http_client
+            .post(format!(
+                "{}/v1/auth/token/create",
+                openbao_addr.trim_end_matches('/')
+            ))
+            .header("X-Vault-Token", openbao_token)
+            .json(&serde_json::json!({
+                "meta": meta,
+                "ttl": ttl,
+                "explicit_max_ttl": ttl,
+                "renewable": false,
+                "display_name": "seal-system-jit",
+            }))
+            .send()
+            .await
+            .map_err(|err| {
+                GatewayError::Http(format!("OpenBao JIT child token request failed: {err}"))
+            })?;
+        if !created.status().is_success() {
+            return Err(GatewayError::Http(format!(
+                "OpenBao JIT child token request returned {}",
+                created.status()
+            )));
+        }
+        let child: OpenBaoTokenCreateResponse = created.json().await.map_err(|err| {
+            GatewayError::Serialization(format!("invalid OpenBao token create response: {err}"))
+        })?;
+        let child_token = child
+            .auth
+            .map(|auth| SensitiveString::new(auth.client_token))
+            .ok_or_else(|| {
+                GatewayError::Serialization(
+                    "OpenBao token create response missing auth.client_token".to_string(),
+                )
+            })?;
+
         let path = format!(
             "{}/v1/{}/creds/{}",
             openbao_addr.trim_end_matches('/'),
@@ -114,7 +233,7 @@ impl CredentialResolver {
         let response = self
             .http_client
             .get(path)
-            .header("X-Vault-Token", openbao_token)
+            .header("X-Vault-Token", child_token.expose())
             .send()
             .await
             .map_err(|err| GatewayError::Http(format!("OpenBao JIT request failed: {err}")))?;
@@ -130,22 +249,9 @@ impl CredentialResolver {
             GatewayError::Serialization(format!("invalid OpenBao JIT response: {err}"))
         })?;
 
-        let data = payload.data.ok_or_else(|| {
+        payload.data.ok_or_else(|| {
             GatewayError::Serialization("OpenBao JIT response missing data".to_string())
-        })?;
-        let token = data
-            .get("token")
-            .or_else(|| data.get("password"))
-            .ok_or_else(|| {
-                GatewayError::Serialization(
-                    "OpenBao JIT response missing token/password field".to_string(),
-                )
-            })?;
-
-        Ok(vec![(
-            "Authorization".to_string(),
-            SensitiveString::new(format!("Bearer {token}")),
-        )])
+        })
     }
 
     async fn resolve_static_ref(
@@ -176,6 +282,26 @@ impl CredentialResolver {
         allow_human_delegated_credentials: bool,
         tenant_id: Option<&str>,
     ) -> Result<RegistryCredentials, GatewayError> {
+        self.resolve_registry_credentials_for_execution(
+            path,
+            zaru_user_token,
+            allow_human_delegated_credentials,
+            tenant_id,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::resolve_registry_credentials`] for the execution
+    /// `execution_id` (aegis-architecture ITEM-67).
+    pub async fn resolve_registry_credentials_for_execution(
+        &self,
+        path: &CredentialResolutionPath,
+        zaru_user_token: Option<&str>,
+        allow_human_delegated_credentials: bool,
+        tenant_id: Option<&str>,
+        execution_id: Option<&str>,
+    ) -> Result<RegistryCredentials, GatewayError> {
         match path {
             CredentialResolutionPath::StaticRef(reference) => {
                 self.resolve_registry_credentials_from_static_ref(reference)
@@ -186,8 +312,13 @@ impl CredentialResolver {
                 role,
             } => {
                 let scoped_path = tenant_scoped_engine_path(openbao_engine_path, tenant_id);
-                self.resolve_registry_credentials_from_system_jit(&scoped_path, role)
-                    .await
+                self.resolve_registry_credentials_from_system_jit(
+                    &scoped_path,
+                    role,
+                    tenant_id,
+                    execution_id,
+                )
+                .await
             }
             CredentialResolutionPath::HumanDelegated { target_service } => {
                 if !allow_human_delegated_credentials {
@@ -252,8 +383,13 @@ impl CredentialResolver {
                 } else {
                     let scoped_path =
                         tenant_scoped_engine_path(system_jit_openbao_engine_path, tenant_id);
-                    self.resolve_registry_credentials_from_system_jit(&scoped_path, system_jit_role)
-                        .await
+                    self.resolve_registry_credentials_from_system_jit(
+                        &scoped_path,
+                        system_jit_role,
+                        tenant_id,
+                        execution_id,
+                    )
+                    .await
                 }
             }
             CredentialResolutionPath::UserBound { provider } => {
@@ -274,47 +410,12 @@ impl CredentialResolver {
         &self,
         openbao_engine_path: &str,
         role: &str,
+        tenant_id: Option<&str>,
+        execution_id: Option<&str>,
     ) -> Result<RegistryCredentials, GatewayError> {
-        let openbao_addr = self.config.openbao_addr.as_deref().ok_or_else(|| {
-            GatewayError::Internal("SEAL_GATEWAY_OPENBAO_ADDR is required".to_string())
-        })?;
-        let openbao_token = self.config.openbao_token.as_deref().ok_or_else(|| {
-            GatewayError::Internal("SEAL_GATEWAY_OPENBAO_TOKEN is required".to_string())
-        })?;
-
-        if openbao_engine_path.trim().is_empty() || role.trim().is_empty() {
-            return Err(GatewayError::Validation(
-                "SystemJit requires non-empty openbao_engine_path and role".to_string(),
-            ));
-        }
-
-        let path = format!(
-            "{}/v1/{}/creds/{}",
-            openbao_addr.trim_end_matches('/'),
-            openbao_engine_path.trim_matches('/'),
-            role
-        );
-        let response = self
-            .http_client
-            .get(path)
-            .header("X-Vault-Token", openbao_token)
-            .send()
-            .await
-            .map_err(|err| GatewayError::Http(format!("OpenBao JIT request failed: {err}")))?;
-
-        if !response.status().is_success() {
-            return Err(GatewayError::Http(format!(
-                "OpenBao JIT request returned {}",
-                response.status()
-            )));
-        }
-
-        let payload: OpenBaoDynamicResponse = response.json().await.map_err(|err| {
-            GatewayError::Serialization(format!("invalid OpenBao JIT response: {err}"))
-        })?;
-        let data = payload.data.ok_or_else(|| {
-            GatewayError::Serialization("OpenBao JIT response missing data".to_string())
-        })?;
+        let data = self
+            .system_jit_data(openbao_engine_path, role, tenant_id, execution_id)
+            .await?;
         self.registry_credentials_from_map(&data, None)
     }
 
@@ -640,6 +741,93 @@ mod tests {
         assert_eq!(headers.len(), 1);
         assert_eq!(headers[0].0, "Authorization");
         assert_eq!(headers[0].1.expose(), "Bearer static-token");
+    }
+
+    /// A mock OpenBao for SystemJit (aegis-architecture ITEM-67): it records
+    /// each `auth/token/create` body and answers the child token
+    /// `child-token-1`, and it answers `tenant-tenant-a/aws/creds/deployer`
+    /// only to that child token. It refuses the gateway's own token.
+    async fn openbao_minting_child_tokens(
+    ) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let created = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = created.clone();
+        let router = Router::new()
+            .route(
+                "/v1/auth/token/create",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(body);
+                        Json(serde_json::json!({"auth": {"client_token": "child-token-1"}}))
+                    }
+                }),
+            )
+            .route(
+                "/v1/tenant-tenant-a/aws/creds/deployer",
+                get(|headers: axum::http::HeaderMap| async move {
+                    if headers.get("X-Vault-Token").and_then(|v| v.to_str().ok())
+                        == Some("child-token-1")
+                    {
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(serde_json::json!({"data": {"token": "jit-token"}})),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({"errors": ["permission denied"]})),
+                        )
+                    }
+                }),
+            );
+        (serve(router).await, created)
+    }
+
+    /// aegis-architecture ITEM-67 (DEC-53 CLAUSE-580, "just-in-time OpenBao
+    /// credentials scoped to the execution"; practice triage §2.2 and R13):
+    /// a SystemJit credential is read with a child token the gateway mints
+    /// for the call, carrying its tenant in `meta` and a bounded TTL, so the
+    /// credential's lease dies with that token. It is never read with the
+    /// gateway's own token. Red first: on trunk the gateway reads it with
+    /// its own token, which this OpenBao refuses, and creates no child token.
+    #[tokio::test]
+    async fn a_system_jit_credential_is_read_with_a_scoped_child_token() {
+        let (openbao, created) = openbao_minting_child_tokens().await;
+        let resolver = resolver_with(None, Some(openbao));
+        let path = CredentialResolutionPath::SystemJit {
+            openbao_engine_path: "aws".to_string(),
+            role: "deployer".to_string(),
+        };
+        let headers = resolver
+            .resolve(&path, None, Some("tenant-a"))
+            .await
+            .expect("the credential is read with the child token");
+        assert_eq!(headers[0].1.expose(), "Bearer jit-token");
+        let created = created.lock().unwrap().clone();
+        assert_eq!(created.len(), 1, "one child token per call");
+        assert_eq!(created[0]["meta"]["tenant"], "tenant-a");
+        assert_eq!(created[0]["ttl"], "3600s");
+        assert_eq!(created[0]["explicit_max_ttl"], "3600s");
+        assert_eq!(created[0]["renewable"], false);
+    }
+
+    /// aegis-architecture ITEM-67: the child token names the execution the
+    /// credential is read for, for a tool call and for a registry pull.
+    #[tokio::test]
+    async fn a_system_jit_child_token_names_its_execution() {
+        let (openbao, created) = openbao_minting_child_tokens().await;
+        let resolver = resolver_with(None, Some(openbao));
+        let path = CredentialResolutionPath::SystemJit {
+            openbao_engine_path: "aws".to_string(),
+            role: "deployer".to_string(),
+        };
+        resolver
+            .resolve_for_execution(&path, None, Some("tenant-a"), Some("exec-67"))
+            .await
+            .expect("resolved");
+        let created = created.lock().unwrap().clone();
+        assert_eq!(created[0]["meta"]["execution_id"], "exec-67");
+        assert_eq!(created[0]["meta"]["tenant"], "tenant-a");
     }
 
     #[tokio::test]

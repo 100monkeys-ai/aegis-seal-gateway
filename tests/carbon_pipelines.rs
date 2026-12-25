@@ -331,6 +331,24 @@ fn apt_fetches_over_https_as_the_apt_debian_preset_admits() {
     );
 }
 
+/// The graceful shutdown test signals its own process with the `kill`
+/// program, which GitHub's runner carries and the slim Rust image does not:
+/// Debian ships it in procps (zaru ITEM-1684).
+#[test]
+fn test_installs_the_kill_program_its_tests_run() {
+    if !read("src/main.rs").contains("Command::new(\"kill\")") {
+        return;
+    }
+    let states = states();
+    let command = states.get("TEST").expect("TEST is a state")["command"][0]
+        .as_str()
+        .expect("TEST has a command");
+    let installs = command
+        .lines()
+        .any(|l| l.contains("apt-get install") && l.split_whitespace().any(|p| p == "procps"));
+    assert!(installs, "TEST runs `kill` and installs no procps");
+}
+
 /// Every image a state or service pulls is ours or our mirror's
 /// (scripts/ci/base-images.sh), or a template naming a built image.
 #[test]

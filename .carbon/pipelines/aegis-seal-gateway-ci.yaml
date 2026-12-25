@@ -163,7 +163,8 @@ spec:
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
-            apt-get install -y --no-install-recommends cmake
+            # procps for `kill`, which the graceful shutdown test runs.
+            apt-get install -y --no-install-recommends cmake procps
             cp -a /workspace/. /src/ && cd /src
             cargo test --locked
         env:

@@ -41,21 +41,22 @@
 #   postgres  public.ecr.aws/docker/library/postgres 16           sha256:a58e0deb…  (ci.yml's)
 name: aegis-seal-gateway-ci
 
-# push to main is lane.landed, a version tag is cut.taken. A lane runs this
-# only when asked, once it is ready to land (pipelines.run naming the lane,
-# on: manual), never on each patch (Jeshua, 2026-12-23, zaru ITEM-1341). The
-# definition is always the trunk's (ADR-0217 D2.3). docs-verification.yml's paths
-# filter and security.yml's weekly schedule are not carried over (recorded on
-# ITEM-1132).
+# A cut's candidate runs this, once per candidate (cut.prepared), so what is cut
+# has been tested first. A landing starts nothing, and neither does the cut
+# itself, which names the state its candidate held (zaru ITEM-1341, 2026-12-25).
+# A lane runs this only when asked, once it is ready to land (pipelines.run
+# naming the lane, on: manual). The definition is always the trunk's (ADR-0217
+# D2.3). docs-verification.yml's paths filter and security.yml's weekly schedule
+# are not carried over (recorded on ITEM-1132).
 on:
-  lane.landed: {}
-  cut.taken: {}
+  cut.prepared: {}
   manual: {}
 
-# A trunk run's group is its revision, which no other run shares, so
-# cancel_in_progress cancels only a lane's earlier run (ADR-0217 D3.10).
+# A candidate's group is its snapshot and a trunk run's its revision, so neither
+# cancels the other: cancel_in_progress cancels only a run of the same lane or
+# revision (ADR-0217 D3.10).
 concurrency:
-  group: 'aegis-seal-gateway-ci-{{#if input.carbon_pipeline.lane}}lane-{{input.carbon_pipeline.lane}}{{else}}rev-{{input.carbon_pipeline.revision_id}}{{/if}}'
+  group: 'aegis-seal-gateway-ci-{{#if input.carbon_pipeline.lane}}lane-{{input.carbon_pipeline.lane}}{{else}}{{#if input.carbon_pipeline.snapshot_id}}cut-{{input.carbon_pipeline.snapshot_id}}{{else}}rev-{{input.carbon_pipeline.revision_id}}{{/if}}{{/if}}'
   cancel_in_progress: true
 
 spec:

@@ -183,22 +183,23 @@ fn the_envelope_is_what_carbon_forge_reads() {
     );
 }
 
-/// A lane's patch starts no run: a lane is run when asked, once it is ready
-/// to land (Jeshua, 2026-12-23, zaru ITEM-1341). No trigger has a filter.
+/// A cut's candidate starts a run, so what is cut has been tested. A lane's
+/// patch, a landing and the cut itself start none: a lane is run when asked
+/// (zaru ITEM-1341). No trigger has a filter.
 #[test]
-fn every_lane_landing_and_cut_starts_a_run() {
+fn only_a_cuts_candidate_starts_a_run_by_itself() {
     let on = match pipeline().get("on") {
         Some(Value::Mapping(m)) => m.clone(),
         other => panic!("{PIPELINE}'s on is not a mapping: {other:?}"),
     };
     let mut events: Vec<&str> = on.keys().map(|k| k.as_str().unwrap()).collect();
     events.sort();
-    assert_eq!(events, ["cut.taken", "lane.landed", "manual"]);
+    assert_eq!(events, ["cut.prepared", "manual"]);
     for (event, filters) in &on {
         let filters = filters.as_mapping().cloned().unwrap_or_default();
         assert!(
             filters.is_empty(),
-            "{} filters {:?}: every landing and cut runs {PIPELINE}",
+            "{} filters {:?}: every candidate runs {PIPELINE}",
             event.as_str().unwrap(),
             filters
         );

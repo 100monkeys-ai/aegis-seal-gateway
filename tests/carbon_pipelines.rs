@@ -349,6 +349,31 @@ fn test_installs_the_kill_program_its_tests_run() {
     assert!(installs, "TEST runs `kill` and installs no procps");
 }
 
+/// `cargo install` refuses a binary that is already in its root and that its
+/// record there does not name. So the audit's own root is cached whole, the
+/// record with the binary, never cargo's bin directory alone, or every run
+/// after the first fails (zaru ITEM-1343, ITEM-1684).
+#[test]
+fn the_audit_tool_is_cached_with_its_install_record() {
+    let states = states();
+    let audit = states.get("RUST_AUDIT").expect("RUST_AUDIT is a state");
+    let command = audit["command"][0]
+        .as_str()
+        .expect("RUST_AUDIT has a command");
+    assert!(
+        command.contains("cargo install cargo-audit --locked --root /cache/tools"),
+        "RUST_AUDIT does not install cargo-audit into a root of its own: {command}"
+    );
+    let cached: Vec<&str> = audit["cache"]["paths"]
+        .as_sequence()
+        .map(|p| p.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    assert!(
+        cached.contains(&"/cache/tools") && !cached.contains(&"/usr/local/cargo/bin"),
+        "RUST_AUDIT does not cache /cache/tools whole: {cached:?}"
+    );
+}
+
 /// Every image a state or service pulls is ours or our mirror's
 /// (scripts/ci/base-images.sh), or a template naming a built image.
 #[test]

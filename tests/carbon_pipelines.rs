@@ -206,6 +206,38 @@ fn only_a_cuts_candidate_starts_a_run_by_itself() {
     }
 }
 
+/// The steps run one after another: of every two, one waits for the other.
+/// They share one large server with the other trees' runs (zaru ITEM-1341).
+#[test]
+fn the_steps_run_one_after_another() {
+    let states = states();
+    let mut waits_for = std::collections::BTreeMap::new();
+    for name in states.keys() {
+        let mut before = std::collections::BTreeSet::new();
+        let mut ask = vec![name.as_str().unwrap().to_string()];
+        while let Some(state) = ask.pop() {
+            let needs = states[state.as_str()]
+                .get("needs")
+                .and_then(Value::as_sequence)
+                .cloned()
+                .unwrap_or_default();
+            for need in needs {
+                let need = need.as_str().unwrap().to_string();
+                if before.insert(need.clone()) {
+                    ask.push(need);
+                }
+            }
+        }
+        waits_for.insert(before.len(), name.as_str().unwrap().to_string());
+    }
+    // One step waits for none, one for one, one for two and so on.
+    assert_eq!(
+        waits_for.len(),
+        states.len(),
+        "steps start together; one of each number waited for: {waits_for:?}"
+    );
+}
+
 /// The manifest starts at START, and every other state needs states that
 /// exist, so none is unreachable.
 #[test]

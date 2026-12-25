@@ -71,9 +71,11 @@ spec:
   spec:
     initial_state: START
     states:
-      # Every job needs START, as every GitHub job starts from the event: the
-      # initial state cannot declare needs (AEGIS ADR-015, Update of
-      # 2026-12-19), and a needs state starts once START has ended.
+      # The steps run one after another, the short ones first: they share one
+      # large server with the other trees' runs, and steps that start together
+      # ask for more than it lends (zaru ITEM-1341, ITEM-1939). A failed step
+      # holds back the ones after it. The initial state cannot declare needs
+      # (AEGIS ADR-015, Update of 2026-12-19).
       START:
         kind: Action
         action: update_blackboard
@@ -86,7 +88,7 @@ spec:
       CHECK:
         kind: ContainerRun
         name: Check & Clippy
-        needs: [START]
+        needs: [RUST_AUDIT]
         image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
         shell: true
         command:
@@ -152,7 +154,7 @@ spec:
       TEST:
         kind: ContainerRun
         name: Test
-        needs: [START]
+        needs: [CHECK]
         image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
         shell: true
         command:
@@ -198,7 +200,7 @@ spec:
       VERIFY_DOCS:
         kind: ContainerRun
         name: Verify Documentation Builds
-        needs: [START]
+        needs: [TEST]
         image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
         shell: true
         command:
@@ -239,7 +241,7 @@ spec:
       RUST_AUDIT:
         kind: ContainerRun
         name: Rust Security Audit
-        needs: [START]
+        needs: [FMT]
         image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
         shell: true
         command:

@@ -964,6 +964,97 @@ async fn a_stored_climbing_credential_path_is_refused_before_openbao_is_asked() 
     }
 }
 
+/// An API is registered with an https address only (seal ADR-0002 D4). The
+/// refusal says so and does not repeat the address.
+#[tokio::test]
+async fn an_api_whose_address_is_not_https_does_not_register() {
+    let gw = Gateway::new().await;
+    for address in [
+        "http://plain.example.test/v1?key=in-the-query",
+        "ftp://plain.example.test/v1?key=in-the-query",
+        "plain.example.test/v1?key=in-the-query",
+    ] {
+        let mut spec = spec_body("plain");
+        spec["base_url"] = json!(address);
+        let (status, value) = gw.call(Method::POST, "/v1/specs", A, Some(spec)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{address}: {value}");
+        let said = value["error"].as_str().expect("a sentence");
+        assert!(said.contains("https"), "{said}");
+        assert!(!said.contains("in-the-query"), "{said}");
+    }
+    let listed = gw.ok(Method::GET, "/v1/specs", A, None).await;
+    assert!(names(&listed).is_empty(), "{listed}");
+}
+
+/// One stored before that rule is refused at its next use, by the explorer and
+/// by a tool built on it, before its credential is read. The person reads which
+/// API it is and what to change. Registering it again while it is still there
+/// is refused too, instead of answering the old registration as the new one.
+#[tokio::test]
+async fn a_stored_api_that_is_not_https_is_refused_before_its_credential_is_read() {
+    use crate::presentation::grpc::proto::gateway_invocation_service_server::GatewayInvocationService;
+    let (openbao, paths) = recording_openbao().await;
+    let gw = Gateway::with_openbao(openbao).await;
+    let mut body = spec_body("weather");
+    body["credential_path"] = json!({"StaticRef": {"key": "team/api"}});
+    let registered = gw
+        .ok(Method::POST, "/v1/specs", A, Some(body.clone()))
+        .await;
+    let id = registered["id"].as_str().expect("spec id").to_string();
+    gw.workflow("weather-today", &id, A).await;
+    let mut stored = gw
+        .state
+        .specs
+        .find_by_id(crate::domain::ApiSpecId(id.parse().expect("uuid")))
+        .await
+        .expect("read")
+        .expect("registered");
+    stored.base_url = "http://plain.example.test/v1?key=in-the-query".to_string();
+    gw.state.specs.save(stored).await.expect("stored");
+
+    let (explored, value) = gw
+        .call(Method::POST, "/v1/explorer", A, Some(explorer_body(&id)))
+        .await;
+    let invoked = gw
+        .grpc()
+        .invoke_workflow(grpc_request(
+            proto::InvokeWorkflowRequest {
+                execution_id: "exec-plain".to_string(),
+                workflow_name: "weather-today".to_string(),
+                input_json: "{}".to_string(),
+                tenant_id: "tenant-a".to_string(),
+                ..Default::default()
+            },
+            SYSTEM,
+        ))
+        .await
+        .expect_err("the tool's API has no https address");
+    let (again, conflict) = gw.call(Method::POST, "/v1/specs", A, Some(body)).await;
+
+    assert_eq!(explored, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    assert_eq!(invoked.code(), tonic::Code::Unavailable, "{invoked}");
+    assert_eq!(
+        invoked
+            .metadata()
+            .get(crate::infrastructure::errors::REFUSAL_CODE_METADATA)
+            .and_then(|code| code.to_str().ok()),
+        Some("SERVICE_UNAVAILABLE"),
+        "the orchestrator relays the sentence only with its code"
+    );
+    assert_eq!(again, StatusCode::CONFLICT, "{conflict}");
+    for said in [
+        value["error"].as_str().expect("a sentence"),
+        invoked.message(),
+        conflict["error"].as_str().expect("a sentence"),
+    ] {
+        assert!(said.contains("'weather'"), "{said}");
+        assert!(said.contains("https"), "{said}");
+        assert!(!said.contains("in-the-query"), "{said}");
+    }
+    let asked = paths.lock().expect("paths").clone();
+    assert!(asked.is_empty(), "the credential was read: {asked:?}");
+}
+
 /// Every deletion of a registration is audited, as its registration is,
 /// with the name it had and the tenant it belonged to, over HTTP and over
 /// gRPC (DEC-84 clause 5: "only admins create or delete them directly,

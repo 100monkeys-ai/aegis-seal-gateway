@@ -25,8 +25,12 @@ include = [
 dev-auth-disabled = []
 
 [dependencies]
+aho-corasick = "1.1"
 anyhow = "1.0"
 async-trait = "0.1"
+# SHA-256 of a SEAL message's signed bytes (src/infrastructure/seal.rs); the
+# token tests generate their RSA keys with it (src/infrastructure/test_tokens.rs).
+aws-lc-rs = "1.18"
 axum = { version = "0.8", features = ["macros"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
@@ -78,7 +82,5 @@ protoc-bin-vendored = "3.0"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
-# Generates the RSA keys the token tests sign with (src/infrastructure/test_tokens.rs).
-aws-lc-rs = "1.18"
 # Generates the throwaway certificate the gRPC TLS tests serve (src/main.rs).
 rcgen = "0.14"

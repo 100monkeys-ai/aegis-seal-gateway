@@ -182,7 +182,6 @@ pub fn policy_violation_type(violation: &PolicyViolation) -> &'static str {
         PolicyViolation::DomainNotAllowed { .. } => "domain_not_allowed",
         PolicyViolation::CommandNotAllowed { .. } => "command_not_allowed",
         PolicyViolation::SubcommandNotAllowed { .. } => "subcommand_not_allowed",
-        PolicyViolation::ConcurrentExecLimitExceeded { .. } => "concurrent_exec_limit_exceeded",
         PolicyViolation::OutputSizeLimitExceeded { .. } => "output_size_limit_exceeded",
     }
 }

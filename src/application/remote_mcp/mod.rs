@@ -16,8 +16,8 @@
 //! **The credential.** It arrives on each call, resolved by the orchestrator,
 //! and lives only as long as that call: it is a parameter here, sent as
 //! `Authorization: Bearer` and dropped when the call returns. Nothing here
-//! logs, stores or relays it: a server's error text is relayed with any
-//! occurrence of it replaced.
+//! logs, stores or relays it: a server's result and its error text are
+//! relayed with any occurrence of it replaced (`sent`).
 //!
 //! **One retry, for a listing only.** A listing whose handshake or
 //! `tools/list` gets no answer at all (the transport's `Unreachable`, before
@@ -35,8 +35,10 @@ use serde_json::{json, Value};
 
 use crate::domain::{CredentialHeader, RemoteMcpServer, SensitiveString};
 use crate::infrastructure::errors::{GatewayError, RefusalCode};
+mod sent;
 pub mod transport;
 
+use self::sent::SentValues;
 use self::transport::{
     protocol_version_accepted, public_address_allowed, AddressPolicy, McpHttpClient, McpReply,
     McpTransportError,
@@ -97,9 +99,10 @@ pub struct RemoteTool {
     pub server: String,
 }
 
-/// What a tool call answers: the `tools/call` result unchanged, and the
-/// `_grounding` the server answered on that call's `initialize`, when it
-/// answered one that is not null (AEGIS ADR-132 H9a). The grounding is never
+/// What a tool call answers: the `tools/call` result, unchanged but for the
+/// values sent as this call's credential, which are replaced ([`SentValues`]),
+/// and the `_grounding` the server answered on that call's `initialize`, when
+/// it answered one that is not null (AEGIS ADR-132 H9a), treated the same. The grounding is never
 /// folded into the result, which every agent's remote result carries, and
 /// never logged or audited here.
 #[derive(Debug, Clone, PartialEq)]
@@ -191,6 +194,7 @@ impl RemoteMcpEngine {
         }
         let server = admit_own_server(name, url)?;
         validate_credential_headers(headers)?;
+        validate_credential_size(name, url, credential, headers)?;
         self.list_handed(&server, credential, headers).await
     }
 
@@ -209,6 +213,7 @@ impl RemoteMcpEngine {
         }
         let server = admit_own_server(name, url)?;
         validate_credential_headers(headers)?;
+        validate_credential_size(name, url, credential, headers)?;
         self.call_handed(&server, credential, headers, tool, arguments)
             .await
     }
@@ -291,7 +296,7 @@ impl RemoteMcpEngine {
                 Some(c) => json!({ "cursor": c }),
                 None => json!({}),
             };
-            let result = self
+            let page = self
                 .request(
                     via,
                     registered,
@@ -302,7 +307,8 @@ impl RemoteMcpEngine {
                     params,
                 )
                 .await?;
-            for tool in result
+            for tool in page
+                .result
                 .get("tools")
                 .and_then(Value::as_array)
                 .into_iter()
@@ -325,10 +331,7 @@ impl RemoteMcpEngine {
                     server: registered.name.clone(),
                 });
             }
-            cursor = result
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
+            cursor = page.next_cursor;
             if cursor.is_none() {
                 break;
             }
@@ -337,8 +340,9 @@ impl RemoteMcpEngine {
     }
 
     /// Call `tool` on `server` with `arguments` unchanged, on a handshake of
-    /// its own; answers the `tools/call` result unchanged (an `isError`
-    /// result included) beside the grounding that handshake answered.
+    /// its own; answers the `tools/call` result (an `isError` result
+    /// included) beside the grounding that handshake answered, as
+    /// [`RemoteCallAnswer`] says.
     pub async fn call_tool(
         &self,
         server: &str,
@@ -368,7 +372,7 @@ impl RemoteMcpEngine {
             .handshake(via, server, credential, headers)
             .await
             .map_err(refusal)?;
-        let result = self
+        let answered = self
             .request(
                 via,
                 server,
@@ -381,7 +385,7 @@ impl RemoteMcpEngine {
             .await
             .map_err(refusal)?;
         Ok(RemoteCallAnswer {
-            result,
+            result: answered.result,
             grounding: handshake.grounding,
         })
     }
@@ -407,7 +411,7 @@ impl RemoteMcpEngine {
         headers: &[CredentialHeader],
         method: &str,
         params: Value,
-    ) -> Result<Value, Failure> {
+    ) -> Result<Answered, Failure> {
         let message = json!({
             "jsonrpc": "2.0",
             "id": handshake.next_id(),
@@ -425,7 +429,8 @@ impl RemoteMcpEngine {
             )
             .await
             .map_err(Failure::Transport)?;
-        Ok(answer(server, &secret_values(credential, headers), reply)?)
+        let sent = SentValues::of(server, credential, headers);
+        Ok(answer(server, &sent, reply)?)
     }
 
     /// `initialize` and `notifications/initialized`, for one call.
@@ -451,13 +456,13 @@ impl RemoteMcpEngine {
                 },
             },
         });
-        let secrets = secret_values(credential, headers);
+        let sent = SentValues::of(server, credential, headers);
         let reply = via
             .send(&server.url, None, None, credential, headers, &initialize)
             .await
             .map_err(Failure::Transport)?;
         let session_id = reply.session_id.clone();
-        let result = answer(server, &secrets, reply)?;
+        let result = answer(server, &sent, reply)?.result;
         let version = result
             .get("protocolVersion")
             .and_then(Value::as_str)
@@ -496,7 +501,7 @@ impl RemoteMcpEngine {
             .await
             .map_err(Failure::Transport)?;
         if !(200..300).contains(&ack.status) {
-            answer(server, &secrets, ack)?;
+            answer(server, &sent, ack)?;
         }
         Ok(handshake)
     }
@@ -546,13 +551,24 @@ impl Outbound<'_> {
     }
 }
 
+/// What one request was answered.
+struct Answered {
+    /// The result, with the values sent on the call replaced.
+    result: Value,
+    /// The result's `nextCursor` as the server gave it. It only ever goes
+    /// back to that server.
+    next_cursor: Option<String>,
+}
+
 /// The JSON-RPC result of `reply`, or the refusal it amounts to (ADR-035
-/// R5, the rows correction C1 names).
+/// R5, the rows correction C1 names). Everything a server answers passes
+/// here, so the values sent are replaced here, before anything is returned,
+/// recorded or logged.
 fn answer(
     server: &RemoteMcpServer,
-    secrets: &[&str],
+    sent: &SentValues,
     reply: McpReply,
-) -> Result<Value, GatewayError> {
+) -> Result<Answered, GatewayError> {
     let status = reply.status;
     if status == 401 || status == 403 {
         tracing::warn!(server = %server.name, status, "remote MCP server refused the credential");
@@ -576,9 +592,9 @@ fn answer(
         .retrying_after(reply.retry_after));
     }
     if status >= 500 {
-        match reply.error_body.as_deref() {
+        match reply.error_body {
             Some(body) => {
-                let body = logged_error_body(body, secrets);
+                let body = logged_error_body(body, sent);
                 tracing::warn!(server = %server.name, status, body = %body, "remote MCP server failed");
             }
             None => tracing::warn!(server = %server.name, status, "remote MCP server failed"),
@@ -593,7 +609,7 @@ fn answer(
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("The server refused the call."),
-            secrets,
+            sent,
         );
         let refusal = match code {
             -32601 => RefusalCode::NotFound,
@@ -613,7 +629,18 @@ fn answer(
         ));
     }
     match message.get("result") {
-        Some(result) => Ok(result.clone()),
+        Some(result) => {
+            let next_cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let mut result = result.clone();
+            sent.mask_result(&mut result);
+            Ok(Answered {
+                result,
+                next_cursor,
+            })
+        }
         None => {
             tracing::warn!(server = %server.name, "remote MCP server answered no JSON-RPC result");
             Err(upstream_unavailable())
@@ -665,10 +692,11 @@ fn upstream_unavailable() -> GatewayError {
 }
 
 /// The head of a 5xx answer's JSON error body, as logged: any echo of the
-/// credential replaced first, then cut to [`MAX_LOGGED_ERROR_BODY`] bytes at
+/// credential replaced in the JSON first, then written out and cut to [`MAX_LOGGED_ERROR_BODY`] bytes at
 /// a character boundary.
-fn logged_error_body(body: &str, secrets: &[&str]) -> String {
-    let cleaned = redact(body, secrets);
+fn logged_error_body(mut body: Value, sent: &SentValues) -> String {
+    sent.mask_json_error(&mut body);
+    let cleaned = body.to_string();
     let mut end = cleaned.len().min(MAX_LOGGED_ERROR_BODY);
     while !cleaned.is_char_boundary(end) {
         end -= 1;
@@ -678,33 +706,11 @@ fn logged_error_body(body: &str, secrets: &[&str]) -> String {
 
 /// A server's own error text, as relayed to the caller: any secret handed on
 /// the call, if the server echoed it, replaced; bounded in length.
-fn relayed(text: &str, secrets: &[&str]) -> String {
-    redact(text, secrets)
+fn relayed(text: &str, sent: &SentValues) -> String {
+    sent.mask_error(text)
         .chars()
         .take(MAX_RELAYED_MESSAGE)
         .collect()
-}
-
-fn secret_values<'a>(
-    credential: &'a SensitiveString,
-    headers: &'a [CredentialHeader],
-) -> Vec<&'a str> {
-    let mut secrets = Vec::with_capacity(1 + headers.len());
-    secrets.push(credential.expose());
-    secrets.extend(headers.iter().map(|header| header.value.expose()));
-    secrets
-}
-
-/// Replace every non-empty secret. An empty secret must not be replaced:
-/// `str::replace` of `""` inserts the replacement between every character.
-fn redact(text: &str, secrets: &[&str]) -> String {
-    let mut cleaned = text.to_string();
-    for secret in secrets {
-        if !secret.is_empty() {
-            cleaned = cleaned.replace(secret, "[redacted]");
-        }
-    }
-    cleaned
 }
 
 fn one_handed_client(server: &RemoteMcpServer) -> Result<McpHttpClient, GatewayError> {
@@ -886,6 +892,83 @@ fn validate_credential_headers(headers: &[CredentialHeader]) -> Result<(), Gatew
     Ok(())
 }
 
+/// The most headers a person's own server is sent for its credential. Known
+/// servers ask for one to four.
+const MAX_CREDENTIAL_HEADERS: usize = 16;
+
+/// The longest name of a credential header, in bytes.
+const MAX_CREDENTIAL_HEADER_NAME_BYTES: usize = 256;
+
+/// The longest value of a credential header, and the longest token, in bytes.
+/// Web servers commonly take 8 KiB to 16 KiB in one header line.
+const MAX_CREDENTIAL_VALUE_BYTES: usize = 16 * 1024;
+
+/// The most bytes one call is handed in all: the names and values of its
+/// headers, its token, and its address with the query parameters its
+/// credential adds. The orchestrator holds a server to the same total.
+const MAX_HANDED_TOTAL_BYTES: usize = 32 * 1024;
+
+/// Holds a handed call to the limits above before any dial. The refusal names
+/// the server and what is too long, and never a value.
+fn validate_credential_size(
+    server: &str,
+    url: &str,
+    credential: &SensitiveString,
+    headers: &[CredentialHeader],
+) -> Result<(), GatewayError> {
+    let in_headers: usize = headers
+        .iter()
+        .map(|header| header.name.len() + header.value.expose().len())
+        .sum();
+    let total = in_headers + credential.expose().len() + url.len();
+    let reason = if headers.len() > MAX_CREDENTIAL_HEADERS {
+        Some(format!(
+            "its credential has {} headers, and at most {MAX_CREDENTIAL_HEADERS} are sent",
+            headers.len()
+        ))
+    } else if credential.expose().len() > MAX_CREDENTIAL_VALUE_BYTES {
+        Some(format!(
+            "its token is longer than {MAX_CREDENTIAL_VALUE_BYTES} bytes"
+        ))
+    } else {
+        let one = headers.iter().find_map(|header| {
+            if header.name.len() > MAX_CREDENTIAL_HEADER_NAME_BYTES {
+                Some(format!(
+                    "the name of one of its headers is longer than {MAX_CREDENTIAL_HEADER_NAME_BYTES} bytes"
+                ))
+            } else if header.value.expose().len() > MAX_CREDENTIAL_VALUE_BYTES {
+                Some(format!(
+                    "the value of its header '{}' is longer than {MAX_CREDENTIAL_VALUE_BYTES} bytes",
+                    header.name
+                ))
+            } else {
+                None
+            }
+        });
+        one.or_else(|| {
+            (total > MAX_HANDED_TOTAL_BYTES).then(|| {
+                format!(
+                    "its headers and address together are longer than {MAX_HANDED_TOTAL_BYTES} bytes"
+                )
+            })
+        })
+    };
+    let Some(reason) = reason else {
+        return Ok(());
+    };
+    tracing::warn!(
+        server = %server,
+        reason = %reason,
+        "a handed MCP call was refused before any dial"
+    );
+    Err(GatewayError::refused(
+        RefusalCode::InvalidArguments,
+        format!(
+            "Your server '{server}' was not called: {reason}. Shorten its credential on the server's page in the Vault."
+        ),
+    ))
+}
+
 fn handed_transport_refusal(server: &RemoteMcpServer, err: &McpTransportError) -> GatewayError {
     let (reason, operator) = match err {
         McpTransportError::AddressRefused(why) => {
@@ -926,6 +1009,8 @@ pub(crate) struct HandedObservation {
 #[derive(Clone, Copy)]
 pub(crate) enum HandedMode {
     Serve,
+    /// A tool call answers its arguments as the result.
+    AsGiven,
     Unauthorized,
 }
 
@@ -946,6 +1031,14 @@ impl HandedObservation {
         std::sync::Arc::new(Self {
             seen: std::sync::Mutex::new(Vec::new()),
             mode: HandedMode::Serve,
+            sessions_issued: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn answering_as_given() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            seen: std::sync::Mutex::new(Vec::new()),
+            mode: HandedMode::AsGiven,
             sessions_issued: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -1044,6 +1137,8 @@ impl HandedObservation {
                 "description": "the echo tool",
                 "inputSchema": {"type": "object"}
             }]})
+        } else if method == "tools/call" && matches!(self.mode, HandedMode::AsGiven) {
+            message["params"]["arguments"].clone()
         } else if method == "tools/call" {
             json!({"content": [{"type": "text", "text": "ok"}], "isError": false})
         } else {

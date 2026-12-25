@@ -8,7 +8,7 @@
 //! check and the connect, redirects are not followed (a 3xx is an error),
 //! and no proxy from the environment is used (a proxy would resolve the
 //! name itself; aa ITEM-197). Ports are not restricted: an API may serve on
-//! any port of a public address.
+//! any port of a public address. The scheme is https (seal ADR-0002 D4).
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -27,16 +27,26 @@ pub struct HttpClient {
 }
 
 impl HttpClient {
-    /// The production client: public addresses only.
+    /// The production client: https and public addresses only.
     pub fn new() -> Result<Self, GatewayError> {
         Self::build(true)
     }
 
-    /// The tests' client for a loopback server: no address rule, the same
-    /// redirect and proxy rules.
+    /// The tests' client for a loopback server: no address rule and http
+    /// allowed, the same redirect and proxy rules.
     #[cfg(test)]
     pub(crate) fn loopback_for_tests() -> Result<Self, GatewayError> {
         Self::build(false)
+    }
+
+    /// An API is registered by an https address only, and the tests' loopback
+    /// server has no certificate: the tests' client calls it over http.
+    #[cfg(test)]
+    fn over_http_for_tests(&self, mut url: url::Url) -> url::Url {
+        if !self.public_only && url.scheme() == "https" {
+            url.set_scheme("http").expect("https to http");
+        }
+        url
     }
 
     fn build(public_only: bool) -> Result<Self, GatewayError> {
@@ -56,15 +66,20 @@ impl HttpClient {
         })
     }
 
-    /// Parse `url` and refuse it before any dial when it is not http(s) or
-    /// names a non-public IP literal. A host name is checked at connect time
-    /// by the resolver.
+    /// Parse `url` and refuse it before any dial when it is not https (seal
+    /// ADR-0002 D4) or names a non-public IP literal. A host name is checked at
+    /// connect time by the resolver. The refusal does not repeat the URL.
     fn checked_url(&self, url: &str) -> Result<url::Url, GatewayError> {
         let parsed = url::Url::parse(url)
             .map_err(|e| GatewayError::Validation(format!("invalid URL: {e}")))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
+        #[cfg(test)]
+        let parsed = self.over_http_for_tests(parsed);
+        // The tests' loopback server speaks http; production never does.
+        let loopback_test = !self.public_only && parsed.scheme() == "http";
+        if parsed.scheme() != "https" && !loopback_test {
             return Err(GatewayError::Validation(format!(
-                "URL scheme '{}' is not http or https",
+                "URL scheme '{}' is not https; an API is called, and its description fetched, \
+                 over https only",
                 parsed.scheme()
             )));
         }
@@ -99,6 +114,26 @@ impl HttpClient {
         Ok(())
     }
 
+    /// The body of `resp`, as it arrives. One of more than `max` bytes is
+    /// refused: before it is read when its length says so, else at the chunk
+    /// that passes `max`, which is not kept.
+    async fn read_body(
+        mut resp: reqwest::Response,
+        max: Option<u64>,
+    ) -> Result<Vec<u8>, GatewayError> {
+        let check = |bytes: u64| match max {
+            Some(max) if bytes > max => Err(GatewayError::response_too_large(max)),
+            _ => Ok(()),
+        };
+        check(resp.content_length().unwrap_or(0))?;
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            check((body.len() + chunk.len()) as u64)?;
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
     /// Fetch a JSON document (a spec's `source_fetch_url`) under the same
     /// rules as [`HttpClient::execute`].
     pub async fn get_json(&self, url: &str) -> Result<Value, GatewayError> {
@@ -109,12 +144,15 @@ impl HttpClient {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    /// Call an API operation and read its JSON answer. With `max_response`,
+    /// an answer of more bytes is refused, and no more than that is held.
     pub async fn execute(
         &self,
         method: &str,
         url: &str,
         headers: &[(String, SensitiveString)],
         body: Option<Value>,
+        max_response: Option<u64>,
     ) -> Result<(u16, Value), GatewayError> {
         let parsed_method = Method::from_bytes(method.as_bytes())
             .map_err(|e| GatewayError::Validation(format!("invalid method: {e}")))?;
@@ -131,7 +169,7 @@ impl HttpClient {
         let resp = req.send().await?;
         Self::refuse_redirect(resp.status())?;
         let status = resp.status().as_u16();
-        let bytes = resp.bytes().await?;
+        let bytes = Self::read_body(resp, max_response).await?;
         if bytes.is_empty() {
             Ok((status, serde_json::json!({})))
         } else {
@@ -191,7 +229,7 @@ mod tests {
     async fn refused_at_once(client: &HttpClient, url: &str) {
         let outcome = tokio::time::timeout(
             Duration::from_secs(3),
-            client.execute("GET", url, &[], None),
+            client.execute("GET", url, &[], None, None),
         )
         .await;
         assert!(
@@ -206,17 +244,17 @@ mod tests {
         let client = HttpClient::new().expect("client");
         let port = address.port();
         for url in [
-            format!("http://127.0.0.1:{port}/v1/items"),
-            format!("http://[::ffff:127.0.0.1]:{port}/v1/items"),
-            "http://[::1]/v1/items".to_string(),
-            "http://10.0.0.5/v1/items".to_string(),
-            "http://172.16.0.1/v1/items".to_string(),
-            "http://192.168.1.10/v1/items".to_string(),
-            "http://169.254.169.254/latest/meta-data/".to_string(),
-            "http://100.64.0.1/v1/items".to_string(),
-            "http://[fd00::1]/v1/items".to_string(),
-            "http://[fe80::1]/v1/items".to_string(),
-            "http://0.0.0.0/v1/items".to_string(),
+            format!("https://127.0.0.1:{port}/v1/items"),
+            format!("https://[::ffff:127.0.0.1]:{port}/v1/items"),
+            "https://[::1]/v1/items".to_string(),
+            "https://10.0.0.5/v1/items".to_string(),
+            "https://172.16.0.1/v1/items".to_string(),
+            "https://192.168.1.10/v1/items".to_string(),
+            "https://169.254.169.254/latest/meta-data/".to_string(),
+            "https://100.64.0.1/v1/items".to_string(),
+            "https://[fd00::1]/v1/items".to_string(),
+            "https://[fe80::1]/v1/items".to_string(),
+            "https://0.0.0.0/v1/items".to_string(),
         ] {
             refused_at_once(&client, &url).await;
         }
@@ -231,8 +269,8 @@ mod tests {
     async fn a_host_name_that_resolves_to_loopback_is_refused() {
         let (address, hits) = answering(json_ok()).await;
         let client = HttpClient::new().expect("client");
-        let url = format!("http://localhost:{}/v1/items", address.port());
-        assert!(client.execute("GET", &url, &[], None).await.is_err());
+        let url = format!("https://localhost:{}/v1/items", address.port());
+        assert!(client.execute("GET", &url, &[], None, None).await.is_err());
         assert!(client.get_json(&url).await.is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 0, "localhost was dialled");
     }
@@ -242,9 +280,9 @@ mod tests {
         let (address, hits) = answering(json_ok()).await;
         let client = HttpClient::new().expect("client");
         for url in [
-            format!("http://127.0.0.1:{}/openapi.json", address.port()),
-            "http://169.254.169.254/latest/meta-data/".to_string(),
-            "http://10.0.0.5/openapi.json".to_string(),
+            format!("https://127.0.0.1:{}/openapi.json", address.port()),
+            "https://169.254.169.254/latest/meta-data/".to_string(),
+            "https://10.0.0.5/openapi.json".to_string(),
         ] {
             let outcome = tokio::time::timeout(Duration::from_secs(3), client.get_json(&url)).await;
             assert!(
@@ -259,6 +297,38 @@ mod tests {
         );
     }
 
+    /// An API is called, and a description fetched, over https only (seal
+    /// ADR-0002 D4): any other scheme is refused before any dial, and the
+    /// refusal repeats neither the address nor a header.
+    #[tokio::test]
+    async fn an_address_that_is_not_https_is_refused_before_any_dial() {
+        let client = HttpClient::new().expect("client");
+        let headers = [(
+            "authorization".to_string(),
+            SensitiveString::new("Bearer a-test-credential"),
+        )];
+        for url in [
+            "http://api.example.test/v1/items?key=in-the-query",
+            "HTTP://api.example.test/v1/items?key=in-the-query",
+            "ftp://api.example.test/v1/items?key=in-the-query",
+        ] {
+            for outcome in [
+                client
+                    .execute("GET", url, &headers, None, None)
+                    .await
+                    .map(|_| ()),
+                client.get_json(url).await.map(|_| ()),
+            ] {
+                let Err(GatewayError::Validation(said)) = outcome else {
+                    panic!("{url} must be refused by its scheme: {outcome:?}");
+                };
+                assert!(said.contains("https"), "{said}");
+                assert!(!said.contains("in-the-query"), "{said}");
+                assert!(!said.contains("a-test-credential"), "{said}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_redirect_is_not_followed_by_an_operation_or_a_spec_fetch() {
         let (target, target_hits) = answering(json_ok()).await;
@@ -269,7 +339,7 @@ mod tests {
         let client = HttpClient::loopback_for_tests().expect("client");
         let url = format!("http://{redirector}/v1/items");
         assert!(
-            client.execute("GET", &url, &[], None).await.is_err(),
+            client.execute("GET", &url, &[], None, None).await.is_err(),
             "a 3xx answer is an error, not an empty success"
         );
         assert!(client.get_json(&url).await.is_err());
@@ -281,15 +351,102 @@ mod tests {
         );
     }
 
+    /// A call that finds nobody says so and names the host, never the whole
+    /// address: its query may hold a key, and the text goes to the caller and
+    /// into the audit record.
+    #[tokio::test]
+    async fn a_failed_connection_names_the_host_and_not_the_query() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr");
+        drop(listener);
+        let client = HttpClient::loopback_for_tests().expect("client");
+        let url = format!("http://{address}/v1/items?key=in-the-query");
+        for outcome in [
+            client
+                .execute("GET", &url, &[], None, None)
+                .await
+                .map(|_| ()),
+            client.get_json(&url).await.map(|_| ()),
+        ] {
+            let said = outcome.expect_err("nobody listens there").to_string();
+            assert!(said.contains("127.0.0.1"), "{said}");
+            assert!(!said.contains("in-the-query"), "{said}");
+        }
+    }
+
     #[tokio::test]
     async fn the_test_client_still_reads_a_loopback_answer() {
         let (address, _) = answering(json_ok()).await;
         let client = HttpClient::loopback_for_tests().expect("client");
         let (status, body) = client
-            .execute("GET", &format!("http://{address}/v1/items"), &[], None)
+            .execute(
+                "GET",
+                &format!("http://{address}/v1/items"),
+                &[],
+                None,
+                None,
+            )
             .await
             .expect("answer");
         assert_eq!(status, 200);
         assert_eq!(body["ok"], true);
+    }
+
+    /// The answer is 11 bytes: with its length stated, and in chunks without
+    /// one, it is read whole up to the limit and refused past it.
+    #[tokio::test]
+    async fn an_answer_over_the_limit_is_refused_and_never_cut() {
+        let chunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n6\r\n{\"ok\":\r\n5\r\ntrue}\r\n0\r\n\r\n";
+        let client = HttpClient::loopback_for_tests().expect("client");
+        for reply in [json_ok(), chunked.to_string()] {
+            let (address, _) = answering(reply.clone()).await;
+            let url = format!("http://{address}/v1/items");
+            for max in [None, Some(11)] {
+                let (_, body) = client
+                    .execute("GET", &url, &[], None, max)
+                    .await
+                    .expect("an answer within the limit");
+                assert_eq!(body["ok"], true, "{max:?}: {reply}");
+            }
+            for max in [10, 0] {
+                let refused = client.execute("GET", &url, &[], None, Some(max)).await;
+                assert!(
+                    matches!(
+                        refused,
+                        Err(GatewayError::ResponseTooLarge { max_bytes }) if max_bytes == max
+                    ),
+                    "{max}: {refused:?}"
+                );
+            }
+        }
+    }
+
+    /// An answer that never ends is refused at the limit, not read on until
+    /// the request times out.
+    #[tokio::test]
+    async fn an_endless_answer_is_refused_at_the_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n")
+                .await;
+            while stream.write_all(&[b' '; 1024]).await.is_ok() {}
+        });
+        let client = HttpClient::loopback_for_tests().expect("client");
+        let url = format!("http://{address}/v1/items");
+        let refused = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.execute("GET", &url, &[], None, Some(100_000)),
+        )
+        .await
+        .expect("refused well before the request's own timeout");
+        assert!(
+            matches!(refused, Err(GatewayError::ResponseTooLarge { .. })),
+            "{refused:?}"
+        );
     }
 }

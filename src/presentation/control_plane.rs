@@ -9,7 +9,7 @@ use crate::domain::{
     SealSessionRecord, SealSessionView, SecurityContext, ToolWorkflow, WorkflowId,
 };
 use crate::infrastructure::auth::TenantContext;
-use crate::infrastructure::errors::{classify_seal_error, GatewayError, SealErrorResponse};
+use crate::infrastructure::errors::{GatewayError, RefusalCode, SealCode, SealErrorResponse};
 use crate::infrastructure::http_client::HttpClient;
 use crate::infrastructure::openapi::parse_operations;
 use crate::presentation::state::AppState;
@@ -57,6 +57,9 @@ pub async fn register_spec(
                 reach(tenant.tenant_id.as_deref(), spec.tenant_id.as_deref()) != Reach::None
             });
         if let Some(spec) = existing {
+            if let Some(why) = spec.address_refusal() {
+                return Err(error_response(GatewayError::Conflict(why)));
+            }
             return Ok(Json(
                 json!({"id": spec.id.0.to_string(), "deduplicated": true}),
             ));
@@ -991,6 +994,13 @@ fn parse_workflow_id(input: &str) -> Result<WorkflowId, GatewayError> {
     Ok(WorkflowId(id))
 }
 
+/// The standard error answer of a refusal with `code`.
+fn seal_refusal(code: SealCode, message: String) -> (StatusCode, Json<Value>) {
+    let body =
+        SealErrorResponse::new(code, message).with_request_id(uuid::Uuid::new_v4().to_string());
+    (code.http_status(), Json(json!(body)))
+}
+
 pub fn error_response(err: GatewayError) -> (StatusCode, Json<Value>) {
     match err {
         GatewayError::Validation(msg) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))),
@@ -1001,17 +1011,17 @@ pub fn error_response(err: GatewayError) -> (StatusCode, Json<Value>) {
         ),
         GatewayError::Forbidden => (StatusCode::FORBIDDEN, Json(json!({"error": "forbidden"}))),
         GatewayError::Conflict(msg) => (StatusCode::CONFLICT, Json(json!({"error": msg}))),
-        GatewayError::Seal(ref msg) => {
-            let code = classify_seal_error(msg);
-            let status = match code {
-                1002..=1006 => StatusCode::UNAUTHORIZED,
-                _ => StatusCode::BAD_REQUEST,
-            };
-            let body = SealErrorResponse::new(code, msg.clone());
-            (
-                status,
-                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({"error": msg}))),
-            )
+        GatewayError::Refused {
+            code: RefusalCode::ServiceUnavailable,
+            message,
+            ..
+        } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": message})),
+        ),
+        GatewayError::Seal { code, message } => seal_refusal(code, message),
+        GatewayError::ResponseTooLarge { .. } => {
+            seal_refusal(SealCode::NoMatchingCapability, err.to_string())
         }
         other => (
             StatusCode::INTERNAL_SERVER_ERROR,

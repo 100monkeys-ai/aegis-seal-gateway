@@ -62,6 +62,11 @@ impl ApiSpec {
                 "ApiSpec.base_url cannot be empty".to_string(),
             ));
         }
+        if !is_https(&base_url) {
+            return Err(GatewayError::Validation(
+                "base_url must be an https address: an API is called over https only".to_string(),
+            ));
+        }
         if operations.is_empty() {
             return Err(GatewayError::Validation(
                 "ApiSpec.operations cannot be empty".to_string(),
@@ -81,6 +86,25 @@ impl ApiSpec {
             tenant_id: None,
         })
     }
+
+    /// Why this API cannot be called, when it was stored with an address that
+    /// is not https: which API it is and what to change. It does not repeat the
+    /// address, whose query may hold a key.
+    pub fn address_refusal(&self) -> Option<String> {
+        (!is_https(&self.base_url)).then(|| {
+            format!(
+                "The API '{}' is registered with an address that is not https, and an API is \
+                 called over https only. Delete that registration, register the API again with \
+                 its https address, and point the tools that use it at the new registration.",
+                self.name
+            )
+        })
+    }
+}
+
+/// Whether `address` is an absolute https URL.
+fn is_https(address: &str) -> bool {
+    url::Url::parse(address).is_ok_and(|url| url.scheme() == "https" && url.has_host())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

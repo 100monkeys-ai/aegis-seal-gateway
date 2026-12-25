@@ -1,35 +1,69 @@
+use axum::http::StatusCode;
 use chrono::Utc;
 use serde::Serialize;
 use thiserror::Error;
 
 // ── SEAL Error Code Registry (ADR-088 §A5) ──
 
-/// SEAL error code constants. Not all codes are used yet — the registry is
-/// defined up-front per ADR-088 §A5 so that future call-sites can reference
-/// them without a code change to the registry itself.
-pub mod seal_codes {
-    // Envelope errors (1000-series)
-    pub const MALFORMED_ENVELOPE: u32 = 1000;
-    pub const INVALID_SIGNATURE: u32 = 1001;
-    pub const SIGNATURE_VERIFICATION_FAILED: u32 = 1002;
-    pub const TOKEN_EXPIRED: u32 = 1003;
-    pub const TOKEN_VERIFICATION_FAILED: u32 = 1004;
-    pub const SESSION_NOT_FOUND: u32 = 1005;
-    pub const SESSION_INACTIVE: u32 = 1006;
+/// Why the SEAL layer refuses a call. Each refusal names its own kind, and the
+/// kind is the numeric code its answer carries, from the registry of ADR-088
+/// §A5. The registry's 2005 (rate limit), 3000 and 3002 (attestation) belong
+/// to checks this gateway does not make: no refusal carries them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealCode {
+    /// The envelope, or the payload in it, is not well formed.
+    MalformedEnvelope = 1000,
+    /// The signature is not 64 bytes in base64.
+    InvalidSignature = 1001,
+    /// The signature does not verify with the session's key.
+    SignatureVerificationFailed = 1002,
+    /// The token is past its `exp`, the envelope is outside the freshness
+    /// window, or the message was already received.
+    TokenExpired = 1003,
+    /// The token's signature or its claims are refused, or its claims are not
+    /// its session's.
+    TokenVerificationFailed = 1004,
+    /// No session for the token's `exec_id`.
+    SessionNotFound = 1005,
+    /// The session is expired or revoked.
+    SessionInactive = 1006,
+    /// The tool is outside the session's own tool patterns.
+    ToolNotAllowed = 2000,
+    ToolDenied = 2001,
+    PathNotAllowed = 2002,
+    CommandNotAllowed = 2003,
+    DomainNotAllowed = 2004,
+    /// No capability of the security context grants the call: none matches the
+    /// tool, or the response is larger than the one that matches allows.
+    NoMatchingCapability = 2006,
+    /// The session's security context is not registered.
+    SecurityContextNotFound = 3001,
+}
 
-    // Policy violations (2000-series)
-    pub const POLICY_VIOLATION_TOOL_NOT_ALLOWED: u32 = 2000;
-    pub const POLICY_VIOLATION_TOOL_DENIED: u32 = 2001;
-    pub const POLICY_VIOLATION_PATH_NOT_ALLOWED: u32 = 2002;
-    pub const POLICY_VIOLATION_COMMAND_NOT_ALLOWED: u32 = 2003;
-    pub const POLICY_VIOLATION_DOMAIN_NOT_ALLOWED: u32 = 2004;
-    pub const POLICY_VIOLATION_RATE_LIMIT_EXCEEDED: u32 = 2005;
-    pub const POLICY_VIOLATION_NO_MATCHING_CAPABILITY: u32 = 2006;
+impl SealCode {
+    pub fn number(self) -> u32 {
+        self as u32
+    }
 
-    // Attestation errors (3000-series).
-    pub const ATTESTATION_WORKLOAD_VERIFICATION_FAILED: u32 = 3000;
-    pub const ATTESTATION_SCOPE_NOT_FOUND: u32 = 3001;
-    pub const ATTESTATION_FAILED: u32 = 3002;
+    /// The HTTP status a refusal of this kind is answered with.
+    pub fn http_status(self) -> StatusCode {
+        match self {
+            Self::MalformedEnvelope => StatusCode::BAD_REQUEST,
+            Self::InvalidSignature
+            | Self::SignatureVerificationFailed
+            | Self::TokenExpired
+            | Self::TokenVerificationFailed
+            | Self::SessionNotFound
+            | Self::SessionInactive => StatusCode::UNAUTHORIZED,
+            Self::ToolNotAllowed
+            | Self::ToolDenied
+            | Self::PathNotAllowed
+            | Self::CommandNotAllowed
+            | Self::DomainNotAllowed
+            | Self::NoMatchingCapability
+            | Self::SecurityContextNotFound => StatusCode::FORBIDDEN,
+        }
+    }
 }
 
 /// Standardized SEAL protocol error response (ADR-088 §A5).
@@ -53,12 +87,12 @@ pub struct SealErrorDetail {
 }
 
 impl SealErrorResponse {
-    pub fn new(code: u32, message: impl Into<String>) -> Self {
+    pub fn new(code: SealCode, message: impl Into<String>) -> Self {
         Self {
             protocol: "seal/v1",
             status: "error",
             error: SealErrorDetail {
-                code,
+                code: code.number(),
                 message: message.into(),
                 timestamp: Utc::now().to_rfc3339(),
                 request_id: None,
@@ -70,66 +104,6 @@ impl SealErrorResponse {
     pub fn with_request_id(mut self, id: String) -> Self {
         self.error.request_id = Some(id);
         self
-    }
-}
-
-/// Map a `GatewayError::Seal` message string to the appropriate SEAL error code.
-pub fn classify_seal_error(msg: &str) -> u32 {
-    use seal_codes::*;
-
-    let lower = msg.to_lowercase();
-    if lower.contains("invalid signature")
-        || lower.contains("bad signature")
-        || lower.contains("signature b64")
-        || lower.contains("signature must be")
-    {
-        INVALID_SIGNATURE
-    } else if lower.contains("signature") {
-        SIGNATURE_VERIFICATION_FAILED
-    } else if lower.contains("timestamp")
-        || lower.contains("freshness")
-        || lower.contains("replay")
-        || lower.contains("duplicate jti")
-    {
-        TOKEN_EXPIRED
-    } else if lower.contains("token invalid")
-        || lower.contains("jwt")
-        || lower.contains("security token")
-    {
-        TOKEN_VERIFICATION_FAILED
-    } else if lower.contains("session not found") {
-        SESSION_NOT_FOUND
-    } else if lower.contains("session")
-        && (lower.contains("expired") || lower.contains("revoked") || lower.contains("inactive"))
-    {
-        SESSION_INACTIVE
-    } else if lower.contains("tool denied") {
-        POLICY_VIOLATION_TOOL_DENIED
-    } else if lower.contains("tool not allowed") {
-        POLICY_VIOLATION_TOOL_NOT_ALLOWED
-    } else if lower.contains("path")
-        && (lower.contains("boundary")
-            || lower.contains("not allowed")
-            || lower.contains("outside"))
-    {
-        POLICY_VIOLATION_PATH_NOT_ALLOWED
-    } else if lower.contains("command") && lower.contains("not allowed") {
-        POLICY_VIOLATION_COMMAND_NOT_ALLOWED
-    } else if lower.contains("domain") && lower.contains("not allowed") {
-        POLICY_VIOLATION_DOMAIN_NOT_ALLOWED
-    } else if lower.contains("rate limit") {
-        POLICY_VIOLATION_RATE_LIMIT_EXCEEDED
-    } else if lower.contains("no matching capability") || lower.contains("capability") {
-        POLICY_VIOLATION_NO_MATCHING_CAPABILITY
-    } else if lower.contains("security context mismatch") || lower.contains("scp") {
-        ATTESTATION_SCOPE_NOT_FOUND
-    } else if lower.contains("workload") || lower.contains("wid") {
-        ATTESTATION_WORKLOAD_VERIFICATION_FAILED
-    } else if lower.contains("attestation") {
-        ATTESTATION_FAILED
-    } else {
-        // Covers "malformed", "invalid", and any unrecognised message.
-        MALFORMED_ENVELOPE
     }
 }
 
@@ -154,8 +128,16 @@ pub enum GatewayError {
     PoolTimeout,
     #[error("http error: {0}")]
     Http(String),
-    #[error("seal error: {0}")]
-    Seal(String),
+    /// The SEAL layer refuses the call: `code` is what the answer's code and
+    /// status come from, `message` is for its reader alone.
+    #[error("seal error: {message}")]
+    Seal { code: SealCode, message: String },
+    /// A tool answered more than the capability its call runs under allows
+    /// (`max_response_size`). Nothing of the answer is given.
+    #[error(
+        "the tool's response is larger than the {max_bytes} bytes its security context allows"
+    )]
+    ResponseTooLarge { max_bytes: u64 },
     #[error("serialization error: {0}")]
     Serialization(String),
     #[error("internal error: {0}")]
@@ -205,6 +187,9 @@ pub enum RefusalCode {
     /// A CLI tool reaches the network, and this gateway has no CLI egress
     /// network (ADR-167 D11.3).
     EgressNotConfigured,
+    /// The tool answered more than the call's security context allows, as the
+    /// orchestrator names a policy limit of its own.
+    LimitExceeded,
 }
 
 /// The gRPC metadata key holding a refusal's [`RefusalCode`].
@@ -230,14 +215,16 @@ impl RefusalCode {
             Self::CredentialMissing => "CREDENTIAL_MISSING",
             Self::EgressNotAllowed => "EGRESS_NOT_ALLOWED",
             Self::EgressNotConfigured => "EGRESS_NOT_CONFIGURED",
+            Self::LimitExceeded => "LIMIT_EXCEEDED",
         }
     }
 
     pub fn grpc_code(&self) -> tonic::Code {
         match self {
-            Self::CredentialBindingRequired | Self::CredentialRejected | Self::EgressNotAllowed => {
-                tonic::Code::PermissionDenied
-            }
+            Self::CredentialBindingRequired
+            | Self::CredentialRejected
+            | Self::EgressNotAllowed
+            | Self::LimitExceeded => tonic::Code::PermissionDenied,
             Self::CredentialChannelNotConfidential
             | Self::UpstreamUnavailable
             | Self::ServiceUnavailable => tonic::Code::Unavailable,
@@ -253,6 +240,22 @@ impl RefusalCode {
 }
 
 impl GatewayError {
+    pub fn seal(code: SealCode, message: impl Into<String>) -> Self {
+        Self::Seal {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// The refusal of a response over `max_bytes`, counted as the policy
+    /// violation it is.
+    pub fn response_too_large(max_bytes: u64) -> Self {
+        crate::infrastructure::metrics::record_policy_violation(
+            &crate::domain::PolicyViolation::OutputSizeLimitExceeded { max_bytes },
+        );
+        Self::ResponseTooLarge { max_bytes }
+    }
+
     pub fn refused(code: RefusalCode, message: impl Into<String>) -> Self {
         Self::Refused {
             code,
@@ -310,8 +313,18 @@ impl GatewayError {
 }
 
 impl From<reqwest::Error> for GatewayError {
+    /// Names the host and leaves out the rest of the address, whose query may
+    /// hold a key.
     fn from(value: reqwest::Error) -> Self {
-        Self::Http(value.to_string())
+        let host = value
+            .url()
+            .and_then(|url| url.host_str())
+            .map(str::to_string);
+        let said = value.without_url();
+        Self::Http(match host {
+            Some(host) => format!("{said} ({host})"),
+            None => said.to_string(),
+        })
     }
 }
 
@@ -336,38 +349,40 @@ impl From<handlebars::TemplateError> for GatewayError {
 impl From<crate::domain::PolicyViolation> for GatewayError {
     fn from(violation: crate::domain::PolicyViolation) -> Self {
         use crate::domain::PolicyViolation;
-        match violation {
+        let (code, message) = match violation {
+            PolicyViolation::OutputSizeLimitExceeded { max_bytes } => {
+                return Self::ResponseTooLarge { max_bytes };
+            }
             PolicyViolation::ToolDenied { tool_name } => {
-                Self::Seal(format!("tool denied: {tool_name}"))
+                (SealCode::ToolDenied, format!("tool denied: {tool_name}"))
             }
-            PolicyViolation::ToolNotAllowed { tool_name, .. } => {
-                Self::Seal(format!("tool not allowed: {tool_name}"))
-            }
-            PolicyViolation::PathOutsideBoundary { path, .. } => {
-                Self::Seal(format!("path outside boundary: {}", path.display()))
-            }
-            PolicyViolation::DomainNotAllowed { domain, .. } => {
-                Self::Seal(format!("domain not allowed: {domain}"))
-            }
-            PolicyViolation::CommandNotAllowed { command, .. } => {
-                Self::Seal(format!("command not allowed: {command}"))
-            }
+            // A context's evaluation gives this only when no capability
+            // matches the tool.
+            PolicyViolation::ToolNotAllowed { tool_name, .. } => (
+                SealCode::NoMatchingCapability,
+                format!("tool not allowed: {tool_name}"),
+            ),
+            PolicyViolation::PathOutsideBoundary { path, .. } => (
+                SealCode::PathNotAllowed,
+                format!("path outside boundary: {}", path.display()),
+            ),
+            PolicyViolation::DomainNotAllowed { domain, .. } => (
+                SealCode::DomainNotAllowed,
+                format!("domain not allowed: {domain}"),
+            ),
+            PolicyViolation::CommandNotAllowed { command, .. } => (
+                SealCode::CommandNotAllowed,
+                format!("command not allowed: {command}"),
+            ),
             PolicyViolation::SubcommandNotAllowed {
                 base_command,
                 subcommand,
                 ..
-            } => Self::Seal(format!(
-                "subcommand not allowed: {base_command} {subcommand}"
-            )),
-            PolicyViolation::ConcurrentExecLimitExceeded { limit } => {
-                Self::Seal(format!("concurrent execution limit exceeded: {limit}"))
-            }
-            PolicyViolation::OutputSizeLimitExceeded {
-                actual_bytes,
-                max_bytes,
-            } => Self::Seal(format!(
-                "output size limit exceeded: {actual_bytes} bytes (max {max_bytes})"
-            )),
-        }
+            } => (
+                SealCode::CommandNotAllowed,
+                format!("subcommand not allowed: {base_command} {subcommand}"),
+            ),
+        };
+        Self::seal(code, message)
     }
 }

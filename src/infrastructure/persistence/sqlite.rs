@@ -649,13 +649,14 @@ impl SecurityContextRepository for SqliteStore {
 
 #[async_trait]
 impl JtiRepository for SqliteStore {
-    async fn record_jti(
+    async fn record_message(
         &self,
         jti: &str,
+        message_sha256: &str,
         expires_at: chrono::DateTime<Utc>,
     ) -> Result<bool, GatewayError> {
         let result = sqlx::query("INSERT OR IGNORE INTO seen_jtis (jti, expires_at) VALUES (?, ?)")
-            .bind(jti)
+            .bind(format!("{jti}:{message_sha256}"))
             .bind(expires_at.to_rfc3339())
             .execute(&self.pool)
             .await?;

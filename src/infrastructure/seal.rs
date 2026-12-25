@@ -1,13 +1,13 @@
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use jsonwebtoken::{decode, DecodingKey};
+use jsonwebtoken::{decode, errors::ErrorKind, DecodingKey};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::domain::{SealEnvelope, SealToolCall, SealToolParams};
 use crate::infrastructure::auth::{identity_kind_of, IdentityKind};
-use crate::infrastructure::errors::GatewayError;
+use crate::infrastructure::errors::{GatewayError, SealCode};
 use crate::infrastructure::metrics::record_signature_failure;
 use crate::infrastructure::token_validation::rs256_validation;
 
@@ -44,8 +44,12 @@ pub struct SealVerifiedCall {
     pub arguments: Value,
     /// Tenant slug extracted from the SEAL security token.
     pub tenant_id: String,
-    /// JWT ID for replay detection.
+    /// JWT ID, one half of what makes a message the same one.
     pub jti: Option<String>,
+    /// SHA-256 (base64url) of the bytes the envelope's signature was verified
+    /// over, the other half: a copy has the same one whatever its unsigned
+    /// parts say, and another call under the same token has another.
+    pub message_sha256: String,
     /// Security context name from the token — validated against the session.
     pub scp: String,
     /// The caller's kind (ADR-100), read from the verified token only.
@@ -67,7 +71,8 @@ async fn trusted_key_for<'a>(
     trust: &SealTokenTrust<'a>,
     security_token: &str,
 ) -> Result<(DecodingKey, &'a str), GatewayError> {
-    let refused = || GatewayError::Seal("security token invalid".to_string());
+    let refused =
+        || GatewayError::seal(SealCode::TokenVerificationFailed, "security token invalid");
     let header = jsonwebtoken::decode_header(security_token).map_err(|e| {
         tracing::warn!(reason = %e, "SEAL security token refused");
         refused()
@@ -94,38 +99,44 @@ pub async fn verify_and_extract(
     public_key_b64: &str,
     trust: &SealTokenTrust<'_>,
 ) -> Result<SealVerifiedCall, GatewayError> {
+    // The session's key cannot be read: nothing verifies with it.
+    let unusable_key = || {
+        record_signature_failure();
+        GatewayError::seal(
+            SealCode::SignatureVerificationFailed,
+            "the session's public key is not an Ed25519 key",
+        )
+    };
     let pk_bytes = base64::engine::general_purpose::STANDARD
         .decode(public_key_b64)
-        .map_err(|e| {
-            record_signature_failure();
-            GatewayError::Seal(format!("invalid public key b64: {e}"))
-        })?;
-    let pk_arr: [u8; 32] = pk_bytes.try_into().map_err(|_| {
-        record_signature_failure();
-        GatewayError::Seal("public key must be 32 bytes".to_string())
-    })?;
-    let key = VerifyingKey::from_bytes(&pk_arr).map_err(|e| {
-        record_signature_failure();
-        GatewayError::Seal(format!("invalid public key: {e}"))
-    })?;
+        .map_err(|_| unusable_key())?;
+    let pk_arr: [u8; 32] = pk_bytes.try_into().map_err(|_| unusable_key())?;
+    let key = VerifyingKey::from_bytes(&pk_arr).map_err(|_| unusable_key())?;
 
+    let malformed_signature = || {
+        record_signature_failure();
+        GatewayError::seal(
+            SealCode::InvalidSignature,
+            "signature must be 64 bytes in base64",
+        )
+    };
     let sig_bytes = base64::engine::general_purpose::STANDARD
         .decode(&envelope.signature)
-        .map_err(|e| {
-            record_signature_failure();
-            GatewayError::Seal(format!("invalid signature b64: {e}"))
-        })?;
-    let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
-        record_signature_failure();
-        GatewayError::Seal("signature must be 64 bytes".to_string())
-    })?;
+        .map_err(|_| malformed_signature())?;
+    let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| malformed_signature())?;
     let sig = Signature::from_bytes(&sig_arr);
 
     let message = signed_message(envelope)?;
-    key.verify(&message, &sig).map_err(|e| {
+    key.verify(&message, &sig).map_err(|_| {
         record_signature_failure();
-        GatewayError::Seal(format!("signature verify failed: {e}"))
+        GatewayError::seal(
+            SealCode::SignatureVerificationFailed,
+            "signature verification failed",
+        )
     })?;
+    let message_sha256 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &message),
+    );
 
     // The envelope's own signature is checked first: a caller who cannot
     // sign one never reaches the key lookup.
@@ -134,25 +145,34 @@ pub async fn verify_and_extract(
     let claims = decode::<SealClaims>(&envelope.security_token, &jwt_key, &validation)
         .map_err(|e| {
             // The log names the failed check; the caller learns only that the
-            // token was refused.
+            // token has expired, or that it was refused.
             tracing::warn!(reason = %e, "SEAL security token refused");
-            GatewayError::Seal("security token invalid".to_string())
+            match e.kind() {
+                ErrorKind::ExpiredSignature => {
+                    GatewayError::seal(SealCode::TokenExpired, "security token expired")
+                }
+                _ => {
+                    GatewayError::seal(SealCode::TokenVerificationFailed, "security token invalid")
+                }
+            }
         })?
         .claims;
 
     // wid is REQUIRED per spec §4.2.2 and must be non-empty (presence is enforced by
     // deserialization; emptiness is an additional validity check).
     if claims.wid.trim().is_empty() {
-        return Err(GatewayError::Seal(
-            "security token wid claim is empty".to_string(),
+        return Err(GatewayError::seal(
+            SealCode::TokenVerificationFailed,
+            "security token wid claim is empty",
         ));
     }
     // Every call is in a tenant: a verified token that names none is refused,
     // never read as a call with no tenant.
     let tenant_id = claims.tenant_id.trim().to_string();
     if tenant_id.is_empty() {
-        return Err(GatewayError::Seal(
-            "security token names no tenant".to_string(),
+        return Err(GatewayError::seal(
+            SealCode::TokenVerificationFailed,
+            "security token names no tenant",
         ));
     }
     let identity_kind = identity_kind_of(
@@ -160,16 +180,15 @@ pub async fn verify_and_extract(
         claims.preferred_username.as_deref(),
     );
 
+    let malformed = |what: &str| GatewayError::seal(SealCode::MalformedEnvelope, what);
     let tool_call: SealToolCall = serde_json::from_value(envelope.payload.clone())
-        .map_err(|e| GatewayError::Seal(format!("invalid payload: {e}")))?;
+        .map_err(|_| malformed("payload must hold a method and its params"))?;
     if tool_call.method != "tools/call" {
-        return Err(GatewayError::Seal(
-            "payload method must be tools/call".to_string(),
-        ));
+        return Err(malformed("payload method must be tools/call"));
     }
 
     let params: SealToolParams = serde_json::from_value(tool_call.params)
-        .map_err(|e| GatewayError::Seal(format!("invalid tools/call params: {e}")))?;
+        .map_err(|_| malformed("tools/call params must hold a name and arguments"))?;
 
     Ok(SealVerifiedCall {
         sub: claims.sub,
@@ -178,23 +197,31 @@ pub async fn verify_and_extract(
         arguments: params.arguments,
         tenant_id,
         jti: claims.jti,
+        message_sha256,
         scp: claims.scp,
         identity_kind,
     })
 }
 
+/// How far an envelope's timestamp may be from the gateway's clock, either
+/// side (SEAL spec §9.1; DEC-88 clause 7, A3).
+pub const FRESHNESS_WINDOW_MS: i64 = 30_000;
+
 fn signed_message(envelope: &SealEnvelope) -> Result<Vec<u8>, GatewayError> {
     if envelope.protocol != "seal/v1" {
-        return Err(GatewayError::Seal(format!(
-            "unsupported SEAL protocol '{}'",
-            envelope.protocol
-        )));
+        return Err(GatewayError::seal(
+            SealCode::MalformedEnvelope,
+            "envelope protocol must be seal/v1",
+        ));
     }
-    let age_seconds = (Utc::now() - envelope.timestamp).num_seconds().abs();
-    if age_seconds > 30 {
-        return Err(GatewayError::Seal(format!(
-            "envelope timestamp is outside the 30 second freshness window ({age_seconds}s)"
-        )));
+    // To the millisecond: whole seconds admitted an envelope up to 30.999 s
+    // off (zaru ITEM-1529).
+    let age_ms = (Utc::now() - envelope.timestamp).num_milliseconds().abs();
+    if age_ms > FRESHNESS_WINDOW_MS {
+        return Err(GatewayError::seal(
+            SealCode::TokenExpired,
+            format!("envelope timestamp is outside the 30 second freshness window ({age_ms} ms)"),
+        ));
     }
     canonical_message(
         &envelope.security_token,
@@ -221,9 +248,12 @@ fn assert_ijson(value: &Value, path: &str) -> Result<(), GatewayError> {
                     .is_some_and(|f| f.is_finite() && f.abs() <= IJSON_LIMIT as f64)
             };
             if !within {
-                return Err(GatewayError::Seal(format!(
-                    "{path} is outside I-JSON: {n} is not a finite number within +/-(2^53-1)"
-                )));
+                return Err(GatewayError::seal(
+                    SealCode::MalformedEnvelope,
+                    format!(
+                        "{path} is outside I-JSON: {n} is not a finite number within +/-(2^53-1)"
+                    ),
+                ));
             }
         }
         Value::Array(items) => {
@@ -245,8 +275,12 @@ fn assert_ijson(value: &Value, path: &str) -> Result<(), GatewayError> {
 /// names sorted by UTF-16 code units at every level, whatever order they
 /// arrived in, ECMAScript number and string serialization, no whitespace.
 fn canonicalize(value: &Value) -> Result<Vec<u8>, GatewayError> {
-    serde_json_canonicalizer::to_vec(value)
-        .map_err(|e| GatewayError::Seal(format!("JCS could not serialize the value: {e}")))
+    serde_json_canonicalizer::to_vec(value).map_err(|e| {
+        GatewayError::seal(
+            SealCode::MalformedEnvelope,
+            format!("JCS could not serialize the value: {e}"),
+        )
+    })
 }
 
 /// The bytes a SEAL envelope's signature covers (SEAL v1 RFC section 7.3):
@@ -468,6 +502,50 @@ mod tests {
                 refused.to_string().contains("I-JSON"),
                 "{}: {refused}",
                 r["name"]
+            );
+        }
+    }
+
+    /// The envelope of [`signed_envelope`] with its timestamp moved by
+    /// `offset_ms` from now, verified against its own key.
+    fn verify_at(offset_ms: i64) -> Result<SealVerifiedCall, GatewayError> {
+        let (mut envelope, public_key_b64) =
+            signed_envelope(sign_rs256(trusted_key(), &valid_seal_claims()));
+        envelope.timestamp = Utc::now() + chrono::Duration::milliseconds(offset_ms);
+        let jwks = crate::infrastructure::jwks_validator::JwksValidator::with_cached_jwks(
+            crate::infrastructure::test_tokens::trusted_jwks(),
+        );
+        let trust = SealTokenTrust {
+            jwks: &jwks,
+            jwks_issuer: TRUSTED_ISSUER,
+            audience: ACCEPTED_AUDIENCE,
+        };
+        futures::executor::block_on(verify_and_extract(&envelope, &public_key_b64, &trust))
+    }
+
+    /// DEC-88 clause 7 (A3): an envelope 31 s old is refused for its age
+    /// before its signature is checked (zaru ITEM-1575).
+    #[test]
+    fn a_stale_envelope_is_refused_before_its_signature_is_checked() {
+        for offset_ms in [-31_000, 31_000] {
+            let refused = verify_at(offset_ms).err().expect("a stale envelope");
+            assert!(
+                refused.to_string().contains("freshness window"),
+                "{offset_ms} ms: {refused}"
+            );
+        }
+    }
+
+    /// The window is 30 s to the millisecond: an envelope 30.5 s from now,
+    /// either side, is refused for its age (zaru ITEM-1529: whole seconds
+    /// let one through up to 30.999 s).
+    #[test]
+    fn an_envelope_just_past_30_seconds_is_refused_for_its_age() {
+        for offset_ms in [-30_500, 30_500] {
+            let refused = verify_at(offset_ms).err().expect("outside the window");
+            assert!(
+                refused.to_string().contains("freshness window"),
+                "{offset_ms} ms: {refused}"
             );
         }
     }

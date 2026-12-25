@@ -8,7 +8,10 @@
 //! result), `bad-args` (JSON-RPC -32602), `custom-fail` (JSON-RPC -32042, its
 //! message echoing the caller's token), `limited` (HTTP 429), `crash`
 //! (HTTP 500), `lost-session` (HTTP 404, as a server that no longer knows
-//! the session would answer). An unknown tool answers -32601.
+//! the session would answer), `as-given` (its arguments are the result),
+//! `split-stream` (an event stream sent in two pieces, cut inside the
+//! caller's token). An unknown tool answers -32601. A token shown `paged`
+//! first gets its list in two pages, with the token in the cursor.
 //!
 //! A token may also be given a `_grounding` the server answers on
 //! `initialize` (AEGIS ADR-132 H9a), as Carbon Forge answers the token's
@@ -203,6 +206,15 @@ async fn handle(State(server): State<Loopback>, headers: HeaderMap, body: String
                     })
                 })
                 .collect();
+            if tools.first().is_some_and(|name| name == "paged") {
+                let cursor = format!("after {}", token.unwrap_or_default());
+                let page = match message["params"]["cursor"].as_str() {
+                    None => json!({"tools": listed[..1], "nextCursor": cursor}),
+                    Some(given) if given == cursor => json!({"tools": listed[1..]}),
+                    Some(_) => return rpc_error(&id, -32602, "Invalid cursor"),
+                };
+                return Json(json!({"jsonrpc": "2.0", "id": id, "result": page})).into_response();
+            }
             Json(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": listed}})).into_response()
         }
         "tools/call" => {
@@ -236,6 +248,19 @@ async fn handle(State(server): State<Loopback>, headers: HeaderMap, body: String
                     .into_response(),
                 "crash" => (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response(),
                 "lost-session" => StatusCode::NOT_FOUND.into_response(),
+                "as-given" => {
+                    Json(json!({"jsonrpc": "2.0", "id": id, "result": arguments})).into_response()
+                }
+                "split-stream" => {
+                    let token = token.unwrap_or_default();
+                    let answer = text_result(&id, format!("sent: {token}"), false);
+                    let stream = format!("data: {answer}\n\n");
+                    let cut = stream.find(&token).expect("the token") + token.len() / 2;
+                    let pieces = [stream[..cut].to_string(), stream[cut..].to_string()]
+                        .map(Ok::<_, std::io::Error>);
+                    let body = axum::body::Body::from_stream(futures::stream::iter(pieces));
+                    ([("content-type", "text/event-stream")], body).into_response()
+                }
                 _ => rpc_error(&id, -32601, "Unknown tool"),
             }
         }

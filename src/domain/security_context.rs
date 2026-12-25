@@ -48,11 +48,7 @@ pub enum PolicyViolation {
         subcommand: String,
         allowed_subcommands: Vec<String>,
     },
-    ConcurrentExecLimitExceeded {
-        limit: u32,
-    },
     OutputSizeLimitExceeded {
-        actual_bytes: u64,
         max_bytes: u64,
     },
 }
@@ -105,17 +101,9 @@ impl std::fmt::Display for PolicyViolation {
                 "subcommand '{}' not allowed for '{}'; allowed: {:?}",
                 subcommand, base_command, allowed_subcommands
             ),
-            PolicyViolation::ConcurrentExecLimitExceeded { limit } => {
-                write!(f, "concurrent execution limit of {} exceeded", limit)
+            PolicyViolation::OutputSizeLimitExceeded { max_bytes } => {
+                write!(f, "response larger than the allowed {} bytes", max_bytes)
             }
-            PolicyViolation::OutputSizeLimitExceeded {
-                actual_bytes,
-                max_bytes,
-            } => write!(
-                f,
-                "output size {} bytes exceeds limit of {} bytes",
-                actual_bytes, max_bytes
-            ),
         }
     }
 }
@@ -124,10 +112,11 @@ impl std::error::Error for PolicyViolation {}
 
 // ── Capability ──
 
-/// Per-capability rate limit configuration.
+/// Per-capability rate limit configuration. It is stored and shown; this
+/// gateway counts no calls against it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RateLimit {
-    /// Maximum number of calls allowed within the window.
+    /// The number of calls within the window.
     pub calls: u32,
     /// Window duration in seconds.
     pub per_seconds: u32,
@@ -154,8 +143,10 @@ pub struct Capability {
     /// one of these entries.
     pub domain_allowlist: Option<Vec<String>>,
     /// Maximum allowed response body size in bytes. `None` means unlimited.
+    /// It holds for each API response a workflow reads and for what a CLI tool
+    /// prints, both streams together; a call over it is refused.
     pub max_response_size: Option<u64>,
-    /// Optional per-capability rate limit. Enforcement is deferred to a later phase.
+    /// A rate limit. It is stored and shown; this gateway does not apply it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimit>,
 }
@@ -450,6 +441,15 @@ impl SecurityContext {
                 .map(|c| c.tool_pattern.clone())
                 .collect(),
         })
+    }
+
+    /// The largest response, in bytes, a call of `tool_name` may read: that of
+    /// the capability that decides the call. `None` is no limit.
+    pub fn max_response_size(&self, tool_name: &str) -> Option<u64> {
+        self.capabilities
+            .iter()
+            .find(|capability| capability.matches_tool_name(tool_name))
+            .and_then(|capability| capability.max_response_size)
     }
 
     /// Check whether a `credentials.*` capability exists (used for human-delegated

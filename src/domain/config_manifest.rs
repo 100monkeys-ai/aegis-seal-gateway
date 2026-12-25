@@ -340,23 +340,34 @@ impl SealGatewayConfigManifest {
         }
     }
 
-    pub fn discover_config() -> Option<PathBuf> {
-        if let Ok(path) = std::env::var("SEAL_GATEWAY_CONFIG_PATH") {
-            let path = PathBuf::from(path);
-            if path.exists() {
-                return Some(path);
+    /// The manifest file to load, or `None` when there is none.
+    ///
+    /// A file named by `SEAL_GATEWAY_CONFIG_PATH` is the only one considered:
+    /// when it cannot be read, that is an error, and no other place is
+    /// searched. Unset or blank, the usual places are searched in order.
+    pub fn discover_config() -> anyhow::Result<Option<PathBuf>> {
+        if let Some(path) = std::env::var_os("SEAL_GATEWAY_CONFIG_PATH") {
+            if !path.to_string_lossy().trim().is_empty() {
+                let path = PathBuf::from(path);
+                ensure_readable_file(&path).map_err(|error| {
+                    anyhow::anyhow!(
+                        "SEAL_GATEWAY_CONFIG_PATH names {}, which cannot be read as a file: {error}",
+                        path.display()
+                    )
+                })?;
+                return Ok(Some(path));
             }
         }
 
         let cwd = PathBuf::from("./seal-gateway-config.yaml");
         if cwd.exists() {
-            return Some(cwd);
+            return Ok(Some(cwd));
         }
 
         if let Some(home) = dirs::home_dir() {
             let user_config = home.join(".aegis").join("seal-gateway-config.yaml");
             if user_config.exists() {
-                return Some(user_config);
+                return Ok(Some(user_config));
             }
         }
 
@@ -370,14 +381,14 @@ impl SealGatewayConfigManifest {
             .join("seal-gateway-config.yaml");
 
         if system_config.exists() {
-            return Some(system_config);
+            return Ok(Some(system_config));
         }
 
-        None
+        Ok(None)
     }
 
     pub fn load_or_default() -> anyhow::Result<Self> {
-        let mut manifest = if let Some(path) = Self::discover_config() {
+        let mut manifest = if let Some(path) = Self::discover_config()? {
             tracing::info!("Loading SEAL gateway config from {:?}", path);
             Self::from_yaml_file(path)?
         } else {
@@ -584,6 +595,15 @@ impl SealGatewayConfigManifest {
         }
         Ok(())
     }
+}
+
+/// Opens `path` for reading and checks that it is no folder, which some
+/// systems open without an error.
+fn ensure_readable_file(path: &Path) -> std::io::Result<()> {
+    if std::fs::File::open(path)?.metadata()?.is_dir() {
+        return Err(std::io::Error::other("it is a folder"));
+    }
+    Ok(())
 }
 
 fn default_bind_addr() -> String {
@@ -840,6 +860,55 @@ spec:
         )
         .expect("parse manifest");
         assert_eq!(plain.spec.network.grpc_tls, None);
+    }
+
+    /// The file `SEAL_GATEWAY_CONFIG_PATH` names is the one loaded, or the
+    /// gateway does not start. One test holds every case, because they share
+    /// the variable. The working directory of a test is this crate's root,
+    /// which has a `seal-gateway-config.yaml` of its own to fall back on.
+    #[test]
+    fn the_file_the_variable_names_is_loaded_or_the_start_is_refused() {
+        const VARIABLE: &str = "SEAL_GATEWAY_CONFIG_PATH";
+        let folder =
+            std::env::temp_dir().join(format!("seal-gateway-named-config-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder for the test");
+
+        let named = folder.join("named.yaml");
+        let mut manifest = manifest_without("none");
+        manifest.metadata.name = "named-by-the-variable".to_string();
+        std::fs::write(
+            &named,
+            serde_norway::to_string(&manifest).expect("write the manifest as YAML"),
+        )
+        .expect("write the named file");
+        std::env::set_var(VARIABLE, &named);
+        let loaded = SealGatewayConfigManifest::load_or_default().expect("the named file loads");
+        assert_eq!(loaded.metadata.name, "named-by-the-variable");
+
+        // No file there, and a folder where a file should be.
+        for path in [folder.join("none.yaml"), folder.clone()] {
+            std::env::set_var(VARIABLE, &path);
+            let refused = match SealGatewayConfigManifest::load_or_default() {
+                Ok(other) => panic!("started on another file: {}", other.metadata.name),
+                Err(error) => format!("{error:#}"),
+            };
+            assert!(
+                refused.contains(VARIABLE) && refused.contains(&path.display().to_string()),
+                "the refusal names the variable and the path: {refused}"
+            );
+        }
+
+        // Blank counts as unset, as for the gateway's other variables.
+        let outcome = || match SealGatewayConfigManifest::load_or_default() {
+            Ok(loaded) => loaded.metadata.name,
+            Err(error) => error.to_string(),
+        };
+        std::env::set_var(VARIABLE, " ");
+        let blank = outcome();
+        std::env::remove_var(VARIABLE);
+        assert_eq!(blank, outcome());
+
+        std::fs::remove_dir_all(&folder).expect("remove the test's folder");
     }
 
     #[test]

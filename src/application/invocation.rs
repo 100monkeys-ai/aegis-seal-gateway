@@ -14,8 +14,7 @@ use crate::domain::{
     SecurityContextRepository, ToolWorkflow, WorkflowId,
 };
 use crate::infrastructure::config::GatewayConfig;
-use crate::infrastructure::errors::GatewayError;
-use crate::infrastructure::errors::RefusalCode;
+use crate::infrastructure::errors::{GatewayError, RefusalCode, SealCode};
 use crate::infrastructure::metrics::{
     record_attestation, record_policy_violation, record_tool_invocation,
 };
@@ -139,7 +138,10 @@ impl InvocationService {
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
                 record_attestation("malformed");
-                GatewayError::Seal("security token missing exec_id".to_string())
+                GatewayError::seal(
+                    SealCode::TokenVerificationFailed,
+                    "security token missing exec_id",
+                )
             })?;
 
         let session = self
@@ -148,9 +150,13 @@ impl InvocationService {
             .await?
             .ok_or_else(|| {
                 record_attestation("unauthorized");
-                GatewayError::Unauthorized
+                GatewayError::seal(
+                    SealCode::SessionNotFound,
+                    "no session for the security token's exec_id",
+                )
             })?;
 
+        let envelope_timestamp = envelope.timestamp;
         let call = verify_and_extract(
             &envelope,
             &session.public_key_b64,
@@ -162,9 +168,10 @@ impl InvocationService {
             // `aegis_seal_signature_failures_total` is incremented inside
             // `verify_and_extract` itself.
             match e {
-                GatewayError::Seal(msg)
-                    if msg.contains("signature") || msg.contains("public key") =>
-                {
+                GatewayError::Seal {
+                    code: SealCode::InvalidSignature | SealCode::SignatureVerificationFailed,
+                    ..
+                } => {
                     record_attestation("signature_invalid");
                 }
                 _ => record_attestation("malformed"),
@@ -172,47 +179,61 @@ impl InvocationService {
         })?;
 
         // JTI is REQUIRED — absence indicates a forged/legacy token (SEAL spec §9.1).
-        let jti = call
-            .jti
-            .as_deref()
-            .ok_or_else(|| GatewayError::Seal("security token missing jti".to_string()))?;
+        let jti = call.jti.as_deref().ok_or_else(|| {
+            GatewayError::seal(
+                SealCode::TokenVerificationFailed,
+                "security token missing jti",
+            )
+        })?;
 
-        // JTI deduplication — reject replayed tokens within the 30s freshness window (SEAL spec §9.1).
-        let jti_expiry = session
-            .expires_at
-            .min(chrono::Utc::now() + chrono::Duration::seconds(30));
-        let is_new = self.jti_repo.record_jti(jti, jti_expiry).await?;
+        // One signed message is accepted once (DEC-88 clause 7, A7). The token
+        // serves many calls, so its jti alone does not make two messages the
+        // same; its jti and the bytes the signature covers do.
+        let is_new = self
+            .jti_repo
+            .record_message(
+                jti,
+                &call.message_sha256,
+                message_remembered_until(envelope_timestamp),
+            )
+            .await?;
         if !is_new {
             record_attestation("replay");
-            return Err(GatewayError::Seal(
-                "duplicate JTI — replay detected".to_string(),
+            return Err(GatewayError::seal(
+                SealCode::TokenExpired,
+                "message already received — replay detected",
             ));
         }
 
         // scp claim must match the session's security context (SEAL spec §4.2.2).
         if call.scp != session.security_context {
             record_attestation("context_mismatch");
-            return Err(GatewayError::Seal(
-                "security context mismatch: scp claim does not match session security_context"
-                    .to_string(),
+            return Err(GatewayError::seal(
+                SealCode::TokenVerificationFailed,
+                "security context mismatch: scp claim does not match session security_context",
             ));
         }
 
-        if call.exec_id != session.execution_id {
+        if call.exec_id != session.execution_id || call.sub != session.agent_id {
             record_attestation("unauthorized");
-            return Err(GatewayError::Unauthorized);
-        }
-        if call.sub != session.agent_id {
-            record_attestation("unauthorized");
-            return Err(GatewayError::Unauthorized);
+            return Err(GatewayError::seal(
+                SealCode::TokenVerificationFailed,
+                "security token is not the session's",
+            ));
         }
         if session.session_status != SealSessionStatus::Active {
             record_attestation("unauthorized");
-            return Err(GatewayError::Unauthorized);
+            return Err(GatewayError::seal(
+                SealCode::SessionInactive,
+                "the session is not active",
+            ));
         }
         if session.expires_at <= chrono::Utc::now() {
             record_attestation("expired");
-            return Err(GatewayError::Unauthorized);
+            return Err(GatewayError::seal(
+                SealCode::SessionInactive,
+                "the session has expired",
+            ));
         }
         if !session
             .allowed_tool_patterns
@@ -220,10 +241,10 @@ impl InvocationService {
             .any(|pattern| tool_pattern_matches(pattern, &call.tool_name))
         {
             record_attestation("tool_not_allowed");
-            return Err(GatewayError::Seal(format!(
-                "tool not allowed: {}",
-                call.tool_name
-            )));
+            return Err(GatewayError::seal(
+                SealCode::ToolNotAllowed,
+                format!("tool not allowed: {}", call.tool_name),
+            ));
         }
         // Every name in this call resolves in the call's tenant (the verified
         // `tenant_id` claim): its own registration, else a global one.
@@ -235,7 +256,10 @@ impl InvocationService {
             .await?
             .ok_or_else(|| {
                 record_attestation("forbidden");
-                GatewayError::Forbidden
+                GatewayError::seal(
+                    SealCode::SecurityContextNotFound,
+                    "the session's security context is not registered",
+                )
             })?;
 
         // Evaluate the security context against the tool call (ADR-088 A1).
@@ -270,6 +294,8 @@ impl InvocationService {
         }
 
         let allow_human_delegated = security_context.allows_human_delegated_credentials();
+
+        let max_response_size = security_context.max_response_size(&call.tool_name);
 
         if crate::application::native_tools::is_native_tool(&call.tool_name) {
             let engine = self.native_tool_engine.as_ref().ok_or_else(|| {
@@ -334,6 +360,7 @@ impl InvocationService {
                     execution_id: call.exec_id,
                     security_context: session.security_context,
                     cli_egress: security_context.cli_egress,
+                    max_response_size,
                     tool_name: call.tool_name,
                     command,
                     args,
@@ -377,6 +404,7 @@ impl InvocationService {
                     zaru_user_token,
                     allow_human_delegated,
                     tenant_id_opt,
+                    max_response_size,
                 )
                 .await;
             let status = if result.is_ok() { "ok" } else { "error" };
@@ -433,6 +461,8 @@ impl InvocationService {
 
         let allow_human_delegated = security_context.allows_human_delegated_credentials();
 
+        let max_response_size = security_context.max_response_size(tool_name);
+
         if crate::application::native_tools::is_native_tool(tool_name) {
             let engine = self.native_tool_engine.as_ref().ok_or_else(|| {
                 GatewayError::Internal(
@@ -475,6 +505,7 @@ impl InvocationService {
                     execution_id: execution_id.to_string(),
                     security_context: security_context.name.clone(),
                     cli_egress: security_context.cli_egress,
+                    max_response_size,
                     tool_name: tool_name.to_string(),
                     command,
                     args: cli_args,
@@ -498,6 +529,7 @@ impl InvocationService {
                     zaru_user_token,
                     allow_human_delegated,
                     tenant,
+                    max_response_size,
                 )
                 .await
         }
@@ -701,15 +733,20 @@ fn tool_pattern_matches(pattern: &str, tool_name: &str) -> bool {
 }
 
 fn decode_unverified(token: &str) -> Result<serde_json::Value, GatewayError> {
+    let refused = || {
+        GatewayError::seal(
+            SealCode::TokenVerificationFailed,
+            "security token is not a JWT",
+        )
+    };
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
-        return Err(GatewayError::Seal("invalid JWT".to_string()));
+        return Err(refused());
     }
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(parts[1])
-        .map_err(|e| GatewayError::Seal(format!("invalid JWT payload encoding: {e}")))?;
-    let value: serde_json::Value = serde_json::from_slice(&payload)?;
-    Ok(value)
+        .map_err(|_| refused())?;
+    serde_json::from_slice(&payload).map_err(|_| refused())
 }
 
 fn parse_fsal_mounts(args: &Value) -> Result<Vec<CliFsalMount>, GatewayError> {
@@ -758,6 +795,17 @@ fn parse_fsal_mounts(args: &Value) -> Result<Vec<CliFsalMount>, GatewayError> {
         ));
     }
     Ok(parsed)
+}
+
+/// Until when a message is remembered (DEC-88 clause 7, A7): until it is too
+/// old to be accepted, and as long again. The margin covers what the signed
+/// whole second leaves open (its fraction, a leap second) and the time a copy
+/// spends between the check of its age and the replay record.
+fn message_remembered_until(
+    envelope_timestamp: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    envelope_timestamp
+        + chrono::Duration::milliseconds(2 * crate::infrastructure::seal::FRESHNESS_WINDOW_MS)
 }
 
 #[cfg(test)]

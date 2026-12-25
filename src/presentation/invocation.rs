@@ -1,39 +1,26 @@
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde_json::{json, Value};
-use uuid::Uuid;
 
 use crate::application::ApiExplorerRequest;
 use crate::domain::SealEnvelope;
 use crate::infrastructure::auth::TenantContext;
-use crate::infrastructure::errors::{classify_seal_error, GatewayError, SealErrorResponse};
+use crate::infrastructure::errors::{GatewayError, SealCode};
 use crate::presentation::control_plane::error_response;
 use crate::presentation::state::AppState;
 
-/// Convert a `GatewayError` to a SEAL-aware HTTP error tuple.
-///
-/// `GatewayError::Seal` variants produce a structured `SealErrorResponse`;
-/// all other variants fall through to the generic `error_response`.
-fn seal_error_response(err: GatewayError) -> (StatusCode, Json<Value>) {
-    log_pool_timeout("invoke_seal", &err);
-    match err {
-        GatewayError::Seal(ref msg) => {
-            let code = classify_seal_error(msg);
-            let status = match code {
-                1001..=1006 => StatusCode::UNAUTHORIZED,
-                2000..=2999 => StatusCode::FORBIDDEN,
-                _ => StatusCode::BAD_REQUEST,
-            };
-            let body = SealErrorResponse::new(code, msg.clone())
-                .with_request_id(Uuid::new_v4().to_string());
-            (
-                status,
-                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({"error": msg}))),
-            )
-        }
-        other => error_response(other),
+/// The answer to a body that is no SEAL envelope. It repeats nothing of the
+/// body, not even the reader's own words, which quote it.
+fn unreadable_envelope(rejection: &JsonRejection) -> (StatusCode, Json<Value>) {
+    let refused =
+        |message: &str| error_response(GatewayError::seal(SealCode::MalformedEnvelope, message));
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        let (_, answer) = refused("the body is larger than this gateway reads");
+        return (StatusCode::PAYLOAD_TOO_LARGE, answer);
     }
+    refused("the body is not a SEAL envelope in JSON")
 }
 
 #[utoipa::path(
@@ -43,19 +30,25 @@ fn seal_error_response(err: GatewayError) -> (StatusCode, Json<Value>) {
     request_body = SealEnvelope,
     responses(
         (status = 200, description = "Invocation result"),
-        (status = 400, description = "Validation / policy error"),
-        (status = 401, description = "SEAL signature verification failed"),
+        (status = 400, description = "Malformed envelope or payload (1000), or a validation error"),
+        (status = 401, description = "The signature, the token or the session is refused (1001 to 1006)"),
+        (status = 403, description = "The policy refuses the call (2000 to 2006), or its security context is not registered (3001)"),
+        (status = 413, description = "The body is over the configured limit (1000)"),
     ),
 )]
 pub async fn invoke_seal(
     State(state): State<AppState>,
-    Json(envelope): Json<SealEnvelope>,
+    envelope: Result<Json<SealEnvelope>, JsonRejection>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Json(envelope) = envelope.map_err(|rejection| unreadable_envelope(&rejection))?;
     let result = state
         .invocation_service
         .invoke_seal(envelope, None)
         .await
-        .map_err(seal_error_response)?;
+        .map_err(|err| {
+            log_pool_timeout("invoke_seal", &err);
+            error_response(err)
+        })?;
     Ok(Json(json!({"result": result})))
 }
 

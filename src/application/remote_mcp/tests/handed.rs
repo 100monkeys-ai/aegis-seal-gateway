@@ -243,3 +243,156 @@ async fn a_one_server_list_failure_is_the_refusal_and_not_an_empty_list() {
     );
     assert!(loopback.seen().is_empty());
 }
+
+const OWN_URL: &str = "https://93.184.216.34/mcp";
+
+fn numbered_headers(count: usize) -> Vec<CredentialHeader> {
+    (0..count)
+        .map(|n| CredentialHeader {
+            name: format!("X-Part-{n}"),
+            value: SensitiveString::new(format!("part-{n}")),
+        })
+        .collect()
+}
+
+fn one_header(name: &str, value: String) -> Vec<CredentialHeader> {
+    vec![CredentialHeader {
+        name: name.to_string(),
+        value: SensitiveString::new(value),
+    }]
+}
+
+#[tokio::test]
+async fn sixteen_headers_and_a_value_of_16_kib_are_sent() {
+    let loopback = Loopback::default();
+    let url = loopback.start().await;
+    let mut headers = numbered_headers(15);
+    headers.extend(one_header(&"N".repeat(256), "v".repeat(16 * 1024)));
+    let observation = HandedObservation::serving();
+    let engine = engine_with(&url, Some(observation.clone()));
+    engine
+        .call_own_server("linear", OWN_URL, &bearer(), &headers, "echo", json!({}))
+        .await
+        .expect("a call at the limits is dialled");
+    let seen = observation.seen();
+    assert!(!seen.is_empty());
+    for header in &headers {
+        assert!(
+            seen[0]
+                .headers
+                .iter()
+                .any(|(name, value)| *name == header.name && value == header.value.expose()),
+            "{} was not sent",
+            header.name
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_call_past_a_limit_is_refused_with_the_servers_name_before_a_dial() {
+    let loopback = Loopback::default();
+    let url = loopback.start().await;
+    let long = "v".repeat(16 * 1024 + 1);
+    let long_url = format!("{OWN_URL}?team={}", "t".repeat(32 * 1024));
+    let cases = [
+        (
+            OWN_URL,
+            bearer(),
+            numbered_headers(17),
+            "its credential has 17 headers, and at most 16 are sent",
+        ),
+        (
+            OWN_URL,
+            bearer(),
+            one_header("X-Api-Key", long.clone()),
+            "the value of its header 'X-Api-Key' is longer than 16384 bytes",
+        ),
+        (
+            OWN_URL,
+            bearer(),
+            one_header(&"N".repeat(257), "short".to_string()),
+            "the name of one of its headers is longer than 256 bytes",
+        ),
+        (
+            OWN_URL,
+            SensitiveString::new(long.clone()),
+            Vec::new(),
+            "its token is longer than 16384 bytes",
+        ),
+        (
+            long_url.as_str(),
+            bearer(),
+            headers(),
+            "its headers and address together are longer than 32768 bytes",
+        ),
+    ];
+    for (address, credential, headers, reason) in cases {
+        let observation = HandedObservation::serving();
+        let engine = engine_with(&url, Some(observation.clone()));
+        let expected = format!(
+            "refused (INVALID_ARGUMENTS): Your server 'linear' was not called: {reason}. Shorten its credential on the server's page in the Vault."
+        );
+        let called = engine
+            .call_own_server("linear", address, &credential, &headers, "echo", json!({}))
+            .await
+            .expect_err(reason);
+        assert_eq!(called.to_string(), expected);
+        let listed = engine
+            .list_own_server("linear", address, &credential, &headers)
+            .await
+            .expect_err(reason);
+        assert_eq!(listed.to_string(), expected);
+        assert!(observation.seen().is_empty(), "dialled: {reason}");
+    }
+    assert!(loopback.seen().is_empty(), "nothing was dialled");
+}
+
+/// Two headers that, with the address and the token, are `total` bytes.
+fn headers_of_total(total: usize) -> Vec<CredentialHeader> {
+    let mut headers = one_header("X-A", "v".repeat(16 * 1024));
+    let known = OWN_URL.len() + BEARER.len() + "X-A".len() + 16 * 1024 + "X-B".len();
+    headers.extend(one_header("X-B", "v".repeat(total - known)));
+    headers
+}
+
+#[tokio::test]
+async fn a_call_of_32_kib_in_all_is_sent_and_one_byte_more_is_refused() {
+    let loopback = Loopback::default();
+    let url = loopback.start().await;
+    let observation = HandedObservation::serving();
+    let engine = engine_with(&url, Some(observation.clone()));
+    let headers = headers_of_total(32 * 1024);
+    engine
+        .call_own_server("linear", OWN_URL, &bearer(), &headers, "echo", json!({}))
+        .await
+        .expect("a call at the total is dialled");
+    assert!(!observation.seen().is_empty());
+
+    for headers in [
+        headers_of_total(32 * 1024 + 1),
+        // No header is near its own limit here.
+        numbered_headers(16)
+            .into_iter()
+            .map(|header| CredentialHeader {
+                name: header.name,
+                value: SensitiveString::new("v".repeat(2 * 1024)),
+            })
+            .collect(),
+        ["X-A", "X-B", "X-C"]
+            .into_iter()
+            .flat_map(|name| one_header(name, "v".repeat(11 * 1024)))
+            .collect(),
+    ] {
+        let observation = HandedObservation::serving();
+        let engine = engine_with(&url, Some(observation.clone()));
+        let refused = engine
+            .call_own_server("linear", OWN_URL, &bearer(), &headers, "echo", json!({}))
+            .await
+            .expect_err("a call past the total was dialled");
+        assert_eq!(
+            refused.to_string(),
+            "refused (INVALID_ARGUMENTS): Your server 'linear' was not called: its headers and address together are longer than 32768 bytes. Shorten its credential on the server's page in the Vault."
+        );
+        assert!(observation.seen().is_empty());
+    }
+}

@@ -35,8 +35,6 @@ pub fn protocol_version_accepted(version: &str) -> bool {
     ACCEPTED_MCP_PROTOCOL_VERSIONS.contains(&version)
 }
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-/// How much of a 5xx answer's JSON error body is kept for the log.
-const MAX_ERROR_BODY: usize = 8 * 1024;
 
 /// Which addresses the client may dial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,10 +86,10 @@ pub struct McpReply {
     /// JSON-RPC error object a non-2xx body held; `None` for a 202 or a body
     /// that held neither.
     pub message: Option<Value>,
-    /// A 5xx answer's body as text (at most [`MAX_ERROR_BODY`] bytes), kept
-    /// only when it is a JSON object with an `error` or a `message` field;
-    /// the caller logs its head with any echo of the credential replaced.
-    pub error_body: Option<String>,
+    /// A 5xx answer's body, kept only when it is a JSON object with an
+    /// `error` or a `message` field; the caller logs its head with any echo
+    /// of the credential replaced.
+    pub error_body: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -228,8 +226,7 @@ impl McpHttpClient {
             } else {
                 let parsed = serde_json::from_slice::<Value>(&body).ok();
                 if status >= 500 && is_json_error(parsed.as_ref()) {
-                    let kept = &body[..body.len().min(MAX_ERROR_BODY)];
-                    error_body = Some(String::from_utf8_lossy(kept).into_owned());
+                    error_body = parsed.clone();
                 }
                 parsed
             }
@@ -354,12 +351,10 @@ async fn read_event_stream(
     mut response: reqwest::Response,
     request_id: Option<&Value>,
 ) -> Result<Option<Value>, McpTransportError> {
-    let mut buffer = String::new();
+    let mut buffer = EventBuffer::default();
     let mut read = 0usize;
     loop {
-        while let Some(end) = event_end(&buffer) {
-            let event: String = buffer.drain(..end.0).collect();
-            buffer.drain(..end.1);
+        while let Some(event) = buffer.next_event() {
             if let Some(found) = response_in_event(&event, request_id) {
                 return Ok(Some(found));
             }
@@ -376,24 +371,60 @@ async fn read_event_stream(
                         "the event stream is larger than the gateway reads".to_string(),
                     ));
                 }
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                buffer.push(&chunk);
             }
             None => {
                 // The stream ended: a last event may lack its blank line.
-                return Ok(response_in_event(&buffer, request_id));
+                return Ok(response_in_event(&buffer.rest(), request_id));
             }
         }
     }
 }
 
-/// The end of the first complete event in `buffer`: (event length, separator
-/// length).
-fn event_end(buffer: &str) -> Option<(usize, usize)> {
-    let lf = buffer.find("\n\n").map(|i| (i, 2));
-    let crlf = buffer.find("\r\n\r\n").map(|i| (i, 4));
-    match (lf, crlf) {
-        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-        (a, b) => a.or(b),
+/// The bytes of an event stream not yet read as events. A chunk may end
+/// inside a letter, so only a whole event is decoded; and no byte is searched
+/// again for an event's end, but the few a separator may have begun in.
+#[derive(Default)]
+struct EventBuffer {
+    bytes: Vec<u8>,
+    /// Where the next event starts.
+    start: usize,
+    /// Up to where `bytes` holds no separator.
+    searched: usize,
+}
+
+impl EventBuffer {
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes.drain(..self.start);
+        self.searched -= self.start;
+        self.start = 0;
+        self.bytes.extend_from_slice(chunk);
+    }
+
+    /// The next complete event, without the blank line that ends it.
+    fn next_event(&mut self) -> Option<String> {
+        for at in self.searched..self.bytes.len() {
+            let rest = &self.bytes[at..];
+            let separator = if rest.starts_with(b"\n\n") {
+                2
+            } else if rest.starts_with(b"\r\n\r\n") {
+                4
+            } else {
+                continue;
+            };
+            let event = String::from_utf8_lossy(&self.bytes[self.start..at]).into_owned();
+            self.start = at + separator;
+            self.searched = self.start;
+            return Some(event);
+        }
+        // The last three bytes may begin a separator the next chunk ends.
+        self.searched = self.bytes.len().saturating_sub(3).max(self.start);
+        None
+    }
+
+    /// What is left when the stream ends.
+    fn rest(&self) -> String {
+        String::from_utf8_lossy(&self.bytes[self.start..]).into_owned()
     }
 }
 
@@ -583,11 +614,10 @@ mod tests {
     #[test]
     fn an_event_stream_answer_is_found_among_other_messages() {
         let stream = "id: 1\ndata:\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\n\n";
-        let mut buffer = stream.to_string();
+        let mut buffer = EventBuffer::default();
+        buffer.push(stream.as_bytes());
         let mut found = None;
-        while let Some(end) = event_end(&buffer) {
-            let event: String = buffer.drain(..end.0).collect();
-            buffer.drain(..end.1);
+        while let Some(event) = buffer.next_event() {
             if let Some(v) = response_in_event(&event, Some(&serde_json::json!(7))) {
                 found = Some(v);
             }
@@ -597,6 +627,82 @@ mod tests {
         let value = response_in_event(event, Some(&serde_json::json!(7))).expect("the response");
         assert_eq!(value["result"]["ok"], true);
         assert!(response_in_event(event, Some(&serde_json::json!(8))).is_none());
+    }
+
+    /// Answers one request with an event stream of `pieces`, one HTTP chunk
+    /// each, which the client reads one at a time.
+    async fn event_stream_of(pieces: Vec<Vec<u8>>) -> url::Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut part = [0u8; 4096];
+            while !request.ends_with(b"}") {
+                let read = socket.read(&mut part).await.expect("read");
+                assert!(read > 0, "the request ended before its body");
+                request.extend_from_slice(&part[..read]);
+            }
+            let mut answer = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n".to_vec();
+            for piece in pieces {
+                answer.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+                answer.extend_from_slice(&piece);
+                answer.extend_from_slice(b"\r\n");
+            }
+            answer.extend_from_slice(b"0\r\n\r\n");
+            socket.write_all(&answer).await.expect("write");
+        });
+        url::Url::parse(&format!("http://{address}/mcp")).expect("url")
+    }
+
+    async fn answer_of(pieces: Vec<Vec<u8>>) -> Option<Value> {
+        let url = event_stream_of(pieces).await;
+        McpHttpClient::new(AddressPolicy::LoopbackForTests)
+            .expect("client")
+            .send(
+                &url,
+                None,
+                None,
+                &SensitiveString::new("token"),
+                &[],
+                &serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call"}),
+            )
+            .await
+            .expect("the stream is read")
+            .message
+    }
+
+    #[tokio::test]
+    async fn a_letter_cut_between_two_chunks_is_read_whole() {
+        for letter in ["\u{e9}", "\u{1f642}"] {
+            let text = format!("a{letter}b");
+            let answer = serde_json::json!({"jsonrpc": "2.0", "id": 7, "result": {"text": text}});
+            let stream = format!("data: {answer}\n\n");
+            let at = stream.find(letter).expect("the letter is sent as it is");
+            for cut in 1..letter.len() {
+                let (first, second) = stream.as_bytes().split_at(at + cut);
+                let message = answer_of(vec![first.to_vec(), second.to_vec()])
+                    .await
+                    .expect("the answer");
+                assert_eq!(message["result"]["text"], text, "cut after byte {cut}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_is_found_wherever_the_stream_is_cut() {
+        for end in ["\n\n", "\r\n\r\n"] {
+            let note = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/progress"});
+            let answer = serde_json::json!({"jsonrpc": "2.0", "id": 7, "result": {"ok": true}});
+            let stream = format!("data: {note}{end}data: {answer}{end}");
+            let bytes = stream.bytes().map(|byte| vec![byte]).collect();
+            let message = answer_of(bytes).await.expect("the answer");
+            assert_eq!(message["result"]["ok"], true);
+        }
     }
 }
 

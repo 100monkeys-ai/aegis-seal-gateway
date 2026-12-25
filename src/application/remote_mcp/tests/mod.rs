@@ -7,6 +7,7 @@ mod error_kind_retry;
 mod grounding;
 mod handed;
 pub(crate) mod loopback;
+mod sent_values;
 mod stateless;
 
 use std::io::Write;

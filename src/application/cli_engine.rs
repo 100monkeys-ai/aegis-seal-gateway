@@ -51,6 +51,9 @@ pub struct CliInvocation {
     pub security_context: String,
     /// The CLI egress of `security_context`, as resolved for the call.
     pub cli_egress: crate::domain::CliEgress,
+    /// The most bytes the tool may print, both streams together, from the
+    /// capability the call runs under; `None` is no limit.
+    pub max_response_size: Option<u64>,
     pub tool_name: String,
     pub command: String,
     pub args: Vec<String>,
@@ -522,7 +525,7 @@ impl CliEngine {
             remove_container(&self.container_cli, &container_name).await;
         }
 
-        let (mut stdout, mut stderr, status_res) =
+        let ((mut stdout, stdout_read), (mut stderr, stderr_read), status_res) =
             run_output.map_err(|_| GatewayError::Internal("cli invocation timeout".to_string()))?;
         if let Some((_, value)) = &secret {
             stdout = scrub(&stdout, value.as_bytes());
@@ -553,6 +556,14 @@ impl CliEngine {
                 })?,
             )
             .await?;
+
+        // What the tool printed is measured, not what was kept of it. The tool
+        // has run to its end: its output is refused, never cut to the limit.
+        if let Some(max_bytes) = invocation.max_response_size {
+            if stdout_read + stderr_read > max_bytes {
+                return Err(GatewayError::response_too_large(max_bytes));
+            }
+        }
 
         Ok(json!({
             "exit_code": code,
@@ -724,26 +735,29 @@ const CLI_OUTPUT_CAP_BYTES: usize = 1_048_576;
 
 /// Read `reader` to its end, keeping at most `keep` bytes and dropping the
 /// rest as it arrives, so a chatty tool holds no more than `keep` in memory
-/// and is never blocked on a full pipe.
-async fn read_capped<R>(reader: Option<R>, keep: usize) -> Vec<u8>
+/// and is never blocked on a full pipe. Answers what it kept and how many
+/// bytes it read.
+async fn read_capped<R>(reader: Option<R>, keep: usize) -> (Vec<u8>, u64)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let Some(mut reader) = reader else {
-        return Vec::new();
-    };
     let mut kept = Vec::new();
+    let mut read = 0u64;
+    let Some(mut reader) = reader else {
+        return (kept, read);
+    };
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                read += n as u64;
                 let room = keep.saturating_sub(kept.len());
                 kept.extend_from_slice(&chunk[..n.min(room)]);
             }
         }
     }
-    kept
+    (kept, read)
 }
 
 /// Remove a tool's container by name, whatever state it is in; a failure is
@@ -1123,6 +1137,7 @@ mod tests {
                 execution_id: "exec-1".to_string(),
                 security_context: "zaru-free".to_string(),
                 cli_egress: Default::default(),
+                max_response_size: None,
                 tool_name: "terraform".to_string(),
                 command: "plan".to_string(),
                 args: vec![],
@@ -1168,6 +1183,7 @@ mod tests {
             execution_id: "exec-1".to_string(),
             security_context: "internal".to_string(),
             cli_egress: Default::default(),
+            max_response_size: None,
             tool_name: "terraform".to_string(),
             command: "plan".to_string(),
             args: vec![],
@@ -1463,6 +1479,7 @@ esac
                 execution_id: "exec-1".to_string(),
                 security_context: "internal".to_string(),
                 cli_egress: Default::default(),
+                max_response_size: None,
                 tool_name: "wrangler-pages-deploy".to_string(),
                 command: "pages".to_string(),
                 args: vec!["deploy".to_string(), "out".to_string()],
@@ -2028,8 +2045,9 @@ esac
     async fn output_is_cut_at_the_cap_while_it_is_read() {
         use tokio::io::AsyncReadExt as _;
         let source = tokio::io::repeat(b'a').take(3 * 1_048_576);
-        let kept = super::read_capped(Some(source), 1_048_576).await;
+        let (kept, read) = super::read_capped(Some(source), 1_048_576).await;
         assert_eq!(kept.len(), 1_048_576);
+        assert_eq!(read, 3 * 1_048_576);
         assert!(
             kept.capacity() <= 2 * 1_048_576,
             "{} bytes held for a 1 MiB cap",
@@ -2225,6 +2243,7 @@ esac
                 execution_id: execution_id.to_string(),
                 security_context: "internal".to_string(),
                 cli_egress: Default::default(),
+                max_response_size: None,
                 tool_name: format!("tool-{tenant}"),
                 command: "plan".to_string(),
                 args: vec![],

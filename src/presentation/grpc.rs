@@ -823,6 +823,9 @@ fn internal(err: crate::infrastructure::errors::GatewayError) -> Status {
         }
         return status;
     }
+    if let GatewayError::ResponseTooLarge { .. } = &err {
+        return refusal_status(RefusalCode::LimitExceeded, &err.to_string());
+    }
     if err.is_pool_timeout() {
         tracing::error!(
             handler = "grpc",
@@ -1321,6 +1324,15 @@ mod invocation_tests {
             Some("EGRESS_NOT_ALLOWED"),
             "{internal:?}"
         );
+    }
+
+    #[test]
+    fn a_response_over_its_limit_is_refused_by_a_code_of_its_own() {
+        let status = internal(GatewayError::response_too_large(100));
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        let code = status.metadata().get(REFUSAL_CODE_METADATA);
+        assert_eq!(code.and_then(|v| v.to_str().ok()), Some("LIMIT_EXCEEDED"));
+        assert!(status.message().contains("100 bytes"), "{status:?}");
     }
 
     #[test]

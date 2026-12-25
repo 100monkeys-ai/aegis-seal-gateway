@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::application::credential_resolver::{CredentialResolver, CredentialScope};
 use crate::domain::{ApiSpecId, ApiSpecRepository, GatewayEvent};
-use crate::infrastructure::errors::GatewayError;
+use crate::infrastructure::errors::{GatewayError, RefusalCode};
 use crate::infrastructure::http_client::HttpClient;
 use crate::infrastructure::persistence::EventStore;
 
@@ -68,6 +68,10 @@ impl ExplorerService {
             .await?
             .filter(|spec| spec.tenant_id.is_none() || spec.tenant_id.as_deref() == tenant_id)
             .ok_or_else(|| GatewayError::NotFound("api spec not found".to_string()))?;
+        // Before the credential is read: there is nowhere it may be sent.
+        if let Some(why) = spec.address_refusal() {
+            return Err(GatewayError::refused(RefusalCode::ServiceUnavailable, why));
+        }
         let operation = spec
             .operations
             .get(&req.operation_id)
@@ -133,7 +137,15 @@ impl ExplorerService {
         };
         let (status, response) = self
             .http_client
-            .execute(&operation.method, &url, &headers, Some(req.parameters))
+            // The explorer runs under no security context, so no capability
+            // limits what it reads.
+            .execute(
+                &operation.method,
+                &url,
+                &headers,
+                Some(req.parameters),
+                None,
+            )
             .await?;
 
         let before = response.to_string().len();
@@ -178,5 +190,139 @@ impl ExplorerService {
             hints,
             operation_metadata: json!({"status": status}),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use async_trait::async_trait;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    use super::*;
+    use crate::domain::{ApiSpec, ApiSpecSummary, CredentialResolutionPath, OperationSpec};
+    use crate::infrastructure::test_tokens::gateway_config_trusting_test_keys;
+
+    struct OneSpec(ApiSpec);
+
+    #[async_trait]
+    impl ApiSpecRepository for OneSpec {
+        async fn save(&self, _: ApiSpec) -> Result<(), GatewayError> {
+            unreachable!("the explorer only reads")
+        }
+        async fn find_by_id(&self, id: ApiSpecId) -> Result<Option<ApiSpec>, GatewayError> {
+            Ok((id == self.0.id).then(|| self.0.clone()))
+        }
+        async fn find_by_source_url(&self, _: &str) -> Result<Option<ApiSpec>, GatewayError> {
+            unreachable!("the explorer finds a spec by its id")
+        }
+        async fn list_for_tenant(
+            &self,
+            _: Option<&str>,
+        ) -> Result<Vec<ApiSpecSummary>, GatewayError> {
+            unreachable!("the explorer finds a spec by its id")
+        }
+        async fn delete(&self, _: ApiSpecId) -> Result<(), GatewayError> {
+            unreachable!("the explorer only reads")
+        }
+    }
+
+    struct NoEvents;
+
+    #[async_trait]
+    impl EventStore for NoEvents {
+        async fn append_event(&self, _: &str, _: &Value) -> Result<(), GatewayError> {
+            Ok(())
+        }
+    }
+
+    /// DEC-53 clause 4: the API answers three fields and the caller selects
+    /// some. It is given those alone, and nothing of the others anywhere in
+    /// the answer. A selector that matches nothing is answered empty.
+    #[tokio::test]
+    async fn an_answer_holds_only_the_fields_the_caller_selected() {
+        let api = Router::new()
+            .route(
+                "/token",
+                post(|| async { Json(json!({"access_token": "exchanged-token"})) }),
+            )
+            .route(
+                "/v1/order",
+                get(|| async {
+                    Json(json!({
+                        "status": "shipped",
+                        "customer": {"city": "Lyon", "phone": "unselected-phone"},
+                        "note": "unselected-note",
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let base = format!("http://{}", listener.local_addr().expect("local addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, api).await;
+        });
+
+        let mut config = gateway_config_trusting_test_keys("sqlite::memory:");
+        config.keycloak_token_exchange_url = Some(format!("{base}/token"));
+        config.keycloak_client_id = Some("aegis-seal-gateway".to_string());
+        config.keycloak_client_secret = Some("client-secret".to_string());
+        let spec = ApiSpec::new(
+            "orders".to_string(),
+            base.replacen("http://", "https://", 1),
+            None,
+            json!({}),
+            HashMap::from([(
+                "getOrder".to_string(),
+                OperationSpec {
+                    operation_id: "getOrder".to_string(),
+                    method: "GET".to_string(),
+                    path: "/v1/order".to_string(),
+                },
+            )]),
+            CredentialResolutionPath::HumanDelegated {
+                target_service: "orders".to_string(),
+            },
+        )
+        .expect("a valid spec");
+        let api_spec_id = spec.id;
+        let explorer = ExplorerService::new(
+            Arc::new(OneSpec(spec)),
+            HttpClient::loopback_for_tests().expect("client"),
+            CredentialResolver::new(config),
+            Arc::new(NoEvents),
+        );
+
+        for (fields, expected) in [
+            (vec!["$.status"], json!({"$.status": ["shipped"]})),
+            (
+                vec!["$.status", "$.customer.city"],
+                json!({"$.status": ["shipped"], "$.customer.city": ["Lyon"]}),
+            ),
+            (vec!["$.absent"], json!({"$.absent": []})),
+            (vec![], json!({})),
+        ] {
+            let answer = explorer
+                .explore(
+                    ApiExplorerRequest {
+                        execution_id: "exec-1".to_string(),
+                        api_spec_id,
+                        operation_id: "getOrder".to_string(),
+                        parameters: json!({}),
+                        fields: fields.iter().map(|field| field.to_string()).collect(),
+                        include_hateoas_hints: true,
+                    },
+                    Some("user-token"),
+                    None,
+                )
+                .await
+                .expect("explored");
+            assert_eq!(answer.sliced_data, expected, "{fields:?}");
+            let whole = serde_json::to_string(&answer).expect("an answer");
+            assert!(!whole.contains("unselected"), "{fields:?}: {whole}");
+        }
     }
 }

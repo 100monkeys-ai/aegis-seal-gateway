@@ -163,11 +163,18 @@ pub trait SecurityContextRepository: Send + Sync {
 
 #[async_trait]
 pub trait JtiRepository: Send + Sync {
-    /// Record a JTI. Returns `true` if this is the first time seeing it.
-    /// Returns `false` if it's a duplicate (replay).
-    async fn record_jti(&self, jti: &str, expires_at: DateTime<Utc>) -> Result<bool, GatewayError>;
+    /// Record a signed message: the `jti` of the token it was sent under and
+    /// the SHA-256 of the bytes its signature covers. Returns `true` for the
+    /// first one and `false` for a copy (replay); of copies that arrive
+    /// together, one is the first.
+    async fn record_message(
+        &self,
+        jti: &str,
+        message_sha256: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, GatewayError>;
 
-    /// Remove expired JTI entries (called by periodic maintenance).
+    /// Remove expired entries (called by periodic maintenance).
     async fn cleanup_expired(&self) -> Result<u64, GatewayError>;
 }
 

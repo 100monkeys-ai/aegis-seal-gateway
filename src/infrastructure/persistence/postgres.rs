@@ -639,15 +639,16 @@ impl SecurityContextRepository for PostgresStore {
 
 #[async_trait]
 impl JtiRepository for PostgresStore {
-    async fn record_jti(
+    async fn record_message(
         &self,
         jti: &str,
+        message_sha256: &str,
         expires_at: chrono::DateTime<Utc>,
     ) -> Result<bool, GatewayError> {
         let result = sqlx::query(
             "INSERT INTO seen_jtis (jti, expires_at) VALUES ($1, $2) ON CONFLICT (jti) DO NOTHING",
         )
-        .bind(jti)
+        .bind(format!("{jti}:{message_sha256}"))
         .bind(expires_at)
         .execute(&self.pool)
         .await?;
@@ -725,7 +726,7 @@ mod tests {
     #[sqlx::test(migrations = "./migrations")]
     async fn cleanup_does_not_starve_request_path(seed_pool: sqlx::PgPool) {
         // Insert 100 000 already-expired rows in one bulk statement. Doing
-        // this via `record_jti` would issue 100k round-trips; we want the
+        // this via `record_message` would issue 100k round-trips; we want the
         // test to be about cleanup behaviour, not seeding throughput.
         let expired = Utc::now() - chrono::Duration::hours(1);
         sqlx::query(

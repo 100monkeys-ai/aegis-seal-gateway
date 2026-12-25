@@ -293,6 +293,63 @@ async fn a_server_error_is_logged_with_its_status_and_its_json_error() {
     );
 }
 
+/// The body is read as JSON before the credential is looked for in it, so a
+/// character the server escaped does not hide it.
+#[tokio::test]
+async fn an_escaped_credential_in_a_server_error_is_not_logged() {
+    let logs = CapturedLogs::default();
+    let _guard = tracing::subscriber::set_default(logs.subscriber());
+    let (engine, _loopback, _front) = engine_behind(vec![Plan::Answer(raw_answer(
+        "500 Internal Server Error",
+        &["content-type: application/json"],
+        r#"{"error":"it threw for \u004dk7\/slash\u002Bcredential-marker"}"#,
+    ))])
+    .await;
+
+    engine
+        .list_tools("loop", &SensitiveString::new("Mk7/slash+credential-marker"))
+        .await
+        .unwrap_err();
+
+    let text = logs.text();
+    assert!(
+        text.contains("it threw for [redacted]"),
+        "the error is logged with the credential replaced:\n{text}"
+    );
+    assert!(
+        !text.contains("credential-marker"),
+        "the credential reached the log:\n{text}"
+    );
+}
+
+/// A long credential repeated past the head that is logged is replaced each
+/// time, so that no part of it moves into the head.
+#[tokio::test]
+async fn a_long_credential_repeated_in_a_server_error_is_not_logged() {
+    let logs = CapturedLogs::default();
+    let _guard = tracing::subscriber::set_default(logs.subscriber());
+    let long = "Mk7long".repeat(430);
+    let body = format!("{{\"error\":\"{long} {long} {long} {long}\"}}");
+    let (engine, _loopback, _front) = engine_behind(vec![Plan::Answer(raw_answer(
+        "503 Service Unavailable",
+        &["content-type: application/json"],
+        &body,
+    ))])
+    .await;
+
+    engine
+        .list_tools("loop", &SensitiveString::new(long))
+        .await
+        .unwrap_err();
+
+    let text = logs.text();
+    assert!(
+        text.contains("[redacted] [redacted] [redacted] [redacted]"),
+        "each is replaced:\n{text}"
+    );
+    assert!(!text.contains("Mk7"), "a part reached the log:\n{text}");
+}
+
 #[tokio::test]
 async fn a_server_error_without_a_json_error_is_logged_with_its_status_alone() {
     let logs = CapturedLogs::default();

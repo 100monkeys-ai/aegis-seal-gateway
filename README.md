@@ -60,7 +60,8 @@ The gateway uses a Kubernetes-style YAML manifest:
 
 Discovery order:
 
-1. `SEAL_GATEWAY_CONFIG_PATH`
+1. `SEAL_GATEWAY_CONFIG_PATH`; when it is set and the file cannot be read, the
+   gateway does not start
 2. `./seal-gateway-config.yaml`
 3. `~/.aegis/seal-gateway-config.yaml`
 4. `/etc/aegis/seal-gateway-config.yaml` (Unix) or

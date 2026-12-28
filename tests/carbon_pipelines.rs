@@ -331,6 +331,47 @@ fn apt_fetches_over_https_as_the_apt_debian_preset_admits() {
     );
 }
 
+/// utoipa-swagger-ui's build script downloads Swagger UI from GitHub with the
+/// `curl` program, which GitHub's runner carries and the slim Rust image does
+/// not, and GitHub sends that download on to codeload.github.com. So every
+/// state that compiles the crate installs curl and may reach both hosts
+/// (zaru ITEM-1341).
+#[test]
+fn a_state_that_builds_the_crate_can_fetch_swagger_ui() {
+    if !read("Cargo.toml").contains("utoipa-swagger-ui") {
+        return;
+    }
+    let states = states();
+    let mut cannot = Vec::new();
+    let mut builds = 0;
+    for (name, state) in &states {
+        let command = state["command"][0].as_str().unwrap_or_default();
+        if !["cargo check", "cargo clippy", "cargo test", "cargo doc"]
+            .iter()
+            .any(|build| command.contains(build))
+        {
+            continue;
+        }
+        builds += 1;
+        let curl = command
+            .lines()
+            .any(|l| l.contains("apt-get install") && l.split_whitespace().any(|p| p == "curl"));
+        let reaches = |host: &str| {
+            state["network"]["egress"]
+                .as_sequence()
+                .is_some_and(|rules| rules.iter().any(|rule| rule["host"].as_str() == Some(host)))
+        };
+        if !(curl && reaches("github.com") && reaches("codeload.github.com")) {
+            cannot.push(name.as_str().unwrap_or("?").to_string());
+        }
+    }
+    assert!(builds > 0, "no state builds the crate");
+    assert!(
+        cannot.is_empty(),
+        "states that build the crate and cannot fetch Swagger UI: {cannot:?}"
+    );
+}
+
 /// The graceful shutdown test signals its own process with the `kill`
 /// program, which GitHub's runner carries and the slim Rust image does not:
 /// Debian ships it in procps (zaru ITEM-1684).

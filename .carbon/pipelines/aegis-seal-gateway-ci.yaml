@@ -97,7 +97,9 @@ spec:
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
-            apt-get install -y --no-install-recommends cmake
+            # curl and its certificates for utoipa-swagger-ui's build script,
+            # which downloads Swagger UI from GitHub.
+            apt-get install -y --no-install-recommends cmake curl ca-certificates
             cp -a /workspace/. /src/ && cd /src
             cargo check --locked
             cargo clippy --all-targets --locked -- -D warnings
@@ -119,6 +121,8 @@ spec:
             - preset: crates
             - preset: apt-debian
             - { host: static.rust-lang.org, ports: [443], protocol: tls }
+            - { host: github.com, ports: [443], protocol: tls }
+            - { host: codeload.github.com, ports: [443], protocol: tls }
         transitions: []
 
       # ---- ci.yml fmt: Rustfmt --------------------------------------------
@@ -164,7 +168,9 @@ spec:
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
             # procps for `kill`, which the graceful shutdown test runs.
-            apt-get install -y --no-install-recommends cmake procps
+            # curl and its certificates for utoipa-swagger-ui's build script,
+            # which downloads Swagger UI from GitHub.
+            apt-get install -y --no-install-recommends cmake procps curl ca-certificates
             cp -a /workspace/. /src/ && cd /src
             cargo test --locked
         env:
@@ -191,6 +197,8 @@ spec:
             - preset: crates
             - preset: apt-debian
             - { host: static.rust-lang.org, ports: [443], protocol: tls }
+            - { host: github.com, ports: [443], protocol: tls }
+            - { host: codeload.github.com, ports: [443], protocol: tls }
           peers:
             - { service: postgres, ports: [5432] }
         transitions: []
@@ -210,7 +218,9 @@ spec:
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
-            apt-get install -y --no-install-recommends cmake
+            # curl and its certificates for utoipa-swagger-ui's build script,
+            # which downloads Swagger UI from GitHub.
+            apt-get install -y --no-install-recommends cmake curl ca-certificates
             cp -a /workspace/. /src/ && cd /src
             mkdir -p proto-vendor/aegis
             cp vendor/aegis-proto/proto/seal_gateway.proto proto-vendor/aegis/seal_gateway.proto
@@ -231,6 +241,8 @@ spec:
             - preset: crates
             - preset: apt-debian
             - { host: static.rust-lang.org, ports: [443], protocol: tls }
+            - { host: github.com, ports: [443], protocol: tls }
+            - { host: codeload.github.com, ports: [443], protocol: tls }
         transitions: []
 
       # ---- security.yml rust-audit: Rust Security Audit -------------------

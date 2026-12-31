@@ -1,8 +1,8 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
-use crate::domain::cli_tool::is_path_segment;
 use crate::application::remote_mcp::validate_credential_header;
+use crate::domain::cli_tool::is_path_segment;
 use crate::domain::{CredentialRef, CredentialResolutionPath, SensitiveString};
 use crate::infrastructure::config::GatewayConfig;
 use crate::infrastructure::errors::{GatewayError, RefusalCode};

@@ -19,8 +19,8 @@ use crate::presentation::control_plane::{
 
 /// The address of an OpenBao that holds a token at every path.
 async fn openbao() -> String {
-    let app = axum::Router::new()
-        .fallback(|| async { Json(json!({"data": {"data": {"token": "t"}}})) });
+    let app =
+        axum::Router::new().fallback(|| async { Json(json!({"data": {"data": {"token": "t"}}})) });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");

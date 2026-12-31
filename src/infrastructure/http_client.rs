@@ -450,7 +450,8 @@ mod tests {
         });
         let client = HttpClient::loopback_for_tests().expect("client");
 
-        let asked = serde_json::json!({"name": "a b&c", "none": null, "page": 2, "tag": ["x", "y"]});
+        let asked =
+            serde_json::json!({"name": "a b&c", "none": null, "page": 2, "tag": ["x", "y"]});
         for (method, asked) in [
             ("GET", asked),
             ("GET", serde_json::json!({})),

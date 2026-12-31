@@ -107,10 +107,14 @@ impl PrivateMcpServer {
             ))
         })?;
         if !is_private_network(address) {
-            return Err(refuse(format!("address {address} is not on a private network")));
+            return Err(refuse(format!(
+                "address {address} is not on a private network"
+            )));
         }
         if ca_path.trim().is_empty() {
-            return Err(refuse("ca_path must name the CA's certificate file".to_string()));
+            return Err(refuse(
+                "ca_path must name the CA's certificate file".to_string(),
+            ));
         }
         Ok(Self {
             server,
@@ -173,8 +177,7 @@ mod tests {
 
     #[test]
     fn the_private_server_is_one_https_name_port_and_address() {
-        let private =
-            PrivateMcpServer::new("openbao", URL, None, "10.89.0.53", CA).expect("valid");
+        let private = PrivateMcpServer::new("openbao", URL, None, "10.89.0.53", CA).expect("valid");
         assert_eq!(private.host(), "aegis-openbao-mcp");
         assert_eq!(private.port(), 8443);
         assert_eq!(private.address.to_string(), "10.89.0.53");

@@ -176,7 +176,9 @@ impl RemoteMcpEngine {
     }
 
     fn private_named(&self, name: &str) -> Option<&(RemoteMcpServer, McpHttpClient)> {
-        self.private.as_ref().filter(|(server, _)| server.name == name)
+        self.private
+            .as_ref()
+            .filter(|(server, _)| server.name == name)
     }
 
     /// The tools `server` shows the holder of `credential` (its list depends

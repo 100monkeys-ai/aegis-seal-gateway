@@ -355,7 +355,11 @@ fn a_fault_is_answered_with_a_request_id_and_its_words_are_in_the_log() {
         let kind = format!("{fault:?}");
         let (status, answer) = error_response(fault);
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{kind}");
-        assert!(!answer.0.to_string().contains(WORDS), "{kind}: {}", answer.0);
+        assert!(
+            !answer.0.to_string().contains(WORDS),
+            "{kind}: {}",
+            answer.0
+        );
         assert!(answer.0["error"].is_string(), "{kind}: {}", answer.0);
         let id = answer.0["request_id"].as_str().expect("a request id");
         assert!(

@@ -327,9 +327,7 @@ mod tests {
         let (url, fetches) = jwks_endpoint();
         let validator = JwksValidator::new(url, 300);
         for kid in [None, Some("")] {
-            let refused = validator
-                .validate(&token_with_kid(kid), "iss", "aud")
-                .await;
+            let refused = validator.validate(&token_with_kid(kid), "iss", "aud").await;
             assert_eq!(refused.err(), Some(StatusCode::UNAUTHORIZED));
         }
         assert!(validator.rsa_key("").await.unwrap().is_none());

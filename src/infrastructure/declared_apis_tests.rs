@@ -12,7 +12,8 @@ use crate::infrastructure::errors::GatewayError;
 use crate::infrastructure::persistence::sqlite::SqliteStore;
 
 const ID: &str = "5b0f7a52-3c1d-4e6f-8a9b-0c1d2e3f4a5b";
-const TEXT: &str = "openapi: 3.0.0\npaths:\n  /sites/{site}:\n    get: { operationId: sites/get }\n";
+const TEXT: &str =
+    "openapi: 3.0.0\npaths:\n  /sites/{site}:\n    get: { operationId: sites/get }\n";
 
 /// A folder with a configuration that declares one API, and its text beside it.
 struct Folder(PathBuf);
@@ -172,7 +173,10 @@ fn a_declaration_that_cannot_hold_is_refused_at_the_start() {
     let twice = hosting(https) + &hosting(https);
     for (entries, needle) in [
         (hosting("http://api.example.test"), "https"),
-        (entry(ID, "hosting", https, own, "hosting.yaml"), "UserBound"),
+        (
+            entry(ID, "hosting", https, own, "hosting.yaml"),
+            "UserBound",
+        ),
         (entry(ID, "hosting", https, bound, "none.yaml"), "none.yaml"),
         (twice, "twice"),
     ] {

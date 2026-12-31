@@ -154,12 +154,7 @@ mod tests {
                 }],
             )
         };
-        assert!(made(
-            r#"{"id": "{{input.id}}"}"#,
-            "$.items[0].id",
-            "{{input.id}}"
-        )
-        .is_ok());
+        assert!(made(r#"{"id": "{{input.id}}"}"#, "$.items[0].id", "{{input.id}}").is_ok());
         for (template, path, parameter) in [
             ("{{> part}}", "$.id", "1"),
             ("{{#if a}}".repeat(33).as_str(), "$.id", "1"),

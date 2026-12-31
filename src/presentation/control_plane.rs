@@ -1167,10 +1167,8 @@ mod refusal_answer_tests {
     #[test]
     fn an_apis_failure_is_answered_as_a_bad_gateway() {
         let message = "The API's answer is larger than the 8 MiB the gateway reads.";
-        let (status, Json(body)) = error_response(GatewayError::refused(
-            RefusalCode::RemoteToolError,
-            message,
-        ));
+        let (status, Json(body)) =
+            error_response(GatewayError::refused(RefusalCode::RemoteToolError, message));
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert_eq!(body["error"], message);
     }

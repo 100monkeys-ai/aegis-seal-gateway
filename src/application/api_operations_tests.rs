@@ -386,10 +386,7 @@ async fn a_connection_goes_only_to_an_api_of_its_provider() {
     let mut call = own.call("repos/list", json!({}));
     call.owner = Workspace;
     call.connection = None;
-    own.service
-        .call(call)
-        .await
-        .expect("its stored credential");
+    own.service.call(call).await.expect("its stored credential");
     assert_eq!(own.seen.header("authorization"), "Bearer stored-token");
 }
 

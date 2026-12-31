@@ -179,12 +179,9 @@ async fn a_redirect_is_refused_and_not_followed() {
 async fn its_client_sends_nothing_over_http_or_to_another_name_or_port() {
     let loopback = accepting();
     let (port, ca) = serve_tls(NAME, loopback.router()).await;
-    let client = McpHttpClient::private_client(
-        &entry(port),
-        ca.as_bytes(),
-        Lookup::Fixed(vec![LOOPBACK]),
-    )
-    .expect("client");
+    let client =
+        McpHttpClient::private_client(&entry(port), ca.as_bytes(), Lookup::Fixed(vec![LOOPBACK]))
+            .expect("client");
     for url in [
         format!("http://{NAME}:{port}/mcp"),
         format!("https://another.test:{port}/mcp"),

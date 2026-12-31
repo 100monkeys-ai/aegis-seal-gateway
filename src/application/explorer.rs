@@ -5,10 +5,74 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::application::credential_resolver::{CredentialResolver, CredentialScope};
-use crate::domain::{ApiSpecId, ApiSpecRepository, GatewayEvent};
+use crate::domain::{response_path, ApiSpecId, ApiSpecRepository, GatewayEvent};
 use crate::infrastructure::errors::{GatewayError, RefusalCode};
-use crate::infrastructure::http_client::HttpClient;
+use crate::infrastructure::http_client::{HttpClient, MAX_ANSWER_BYTES};
 use crate::infrastructure::persistence::EventStore;
+
+/// The most fields one request may ask for; each reads the whole response.
+const MAX_FIELDS: usize = 64;
+
+/// Counts what is written to it down from the bytes that may be, and keeps
+/// none of it.
+struct BytesLeft(usize);
+
+impl std::io::Write for BytesLeft {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let left = self.0.checked_sub(bytes.len());
+        self.0 = left.ok_or_else(|| std::io::Error::other("no bytes left"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The values of `response` at each of `fields`, together at most as long as a
+/// response the client reads ([`MAX_ANSWER_BYTES`]). The values of a field may
+/// lie within each other, so they are counted before they are copied.
+fn values_of(
+    response: &Value,
+    fields: &[String],
+) -> Result<serde_json::Map<String, Value>, GatewayError> {
+    let mut left = BytesLeft(MAX_ANSWER_BYTES as usize);
+    let mut values = serde_json::Map::new();
+    for field in fields {
+        let selected = response_path::select(response, field).map_err(|e| {
+            GatewayError::Validation(format!("invalid explorer field '{field}': {e}"))
+        })?;
+        serde_json::to_writer(&mut left, &selected).map_err(|_| {
+            GatewayError::Validation(format!(
+                "the values of the fields are more than {MAX_ANSWER_BYTES} bytes together; ask \
+                 for fewer or for smaller ones"
+            ))
+        })?;
+        values.insert(
+            field.clone(),
+            Value::Array(selected.into_iter().cloned().collect()),
+        );
+    }
+    Ok(values)
+}
+
+/// Refuses fields the explorer does not take, before the API is called.
+fn check_fields(fields: &[String]) -> Result<(), GatewayError> {
+    if fields.len() > MAX_FIELDS {
+        return Err(GatewayError::Validation(format!(
+            "at most {MAX_FIELDS} fields can be asked for at once"
+        )));
+    }
+    for (index, field) in fields.iter().enumerate() {
+        if let Some(why) = response_path::refusal(field) {
+            return Err(GatewayError::Validation(format!(
+                "invalid explorer field {}: {why}",
+                index + 1
+            )));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ApiExplorerRequest {
@@ -64,6 +128,7 @@ impl ExplorerService {
         zaru_user_token: Option<&str>,
         tenant_id: Option<&str>,
     ) -> Result<ApiExplorerResponse, GatewayError> {
+        check_fields(&req.fields)?;
         let spec = self
             .specs
             .find_for_calls(req.api_spec_id)
@@ -163,17 +228,7 @@ impl ExplorerService {
             .await?;
 
         let before = response.to_string().len();
-        let mut sliced = serde_json::Map::new();
-        for field in &req.fields {
-            let selected = jsonpath_lib::select(&response, field).map_err(|e| {
-                GatewayError::Validation(format!("invalid explorer field '{field}': {e}"))
-            })?;
-            sliced.insert(
-                field.clone(),
-                Value::Array(selected.into_iter().cloned().collect()),
-            );
-        }
-        let sliced_data = Value::Object(sliced);
+        let sliced_data = Value::Object(values_of(&response, &req.fields)?);
         let after = sliced_data.to_string().len();
 
         self.event_store
@@ -321,11 +376,9 @@ mod tests {
         );
     }
 
-    /// DEC-53 clause 4: the API answers three fields and the caller selects
-    /// some. It is given those alone, and nothing of the others anywhere in
-    /// the answer. A selector that matches nothing is answered empty.
-    #[tokio::test]
-    async fn an_answer_holds_only_the_fields_the_caller_selected() {
+    /// The explorer over an API whose operation `getOrder` answers `order`, and
+    /// the id of its spec.
+    async fn explorer_of(order: Value) -> (ExplorerService, ApiSpecId) {
         let api = Router::new()
             .route(
                 "/token",
@@ -333,12 +386,9 @@ mod tests {
             )
             .route(
                 "/v1/order",
-                get(|| async {
-                    Json(json!({
-                        "status": "shipped",
-                        "customer": {"city": "Lyon", "phone": "unselected-phone"},
-                        "note": "unselected-note",
-                    }))
+                get(move || {
+                    let order = order.clone();
+                    async move { Json(order) }
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -378,7 +428,55 @@ mod tests {
             CredentialResolver::new(config),
             Arc::new(NoEvents),
         );
+        (explorer, api_spec_id)
+    }
 
+    async fn ask(
+        (explorer, api_spec_id): &(ExplorerService, ApiSpecId),
+        fields: &[&str],
+    ) -> Result<ApiExplorerResponse, GatewayError> {
+        let request = ApiExplorerRequest {
+            execution_id: "exec-1".to_string(),
+            api_spec_id: *api_spec_id,
+            operation_id: "getOrder".to_string(),
+            parameters: json!({}),
+            fields: fields.iter().map(|field| field.to_string()).collect(),
+            include_hateoas_hints: true,
+        };
+        explorer.explore(request, Some("user-token"), None).await
+    }
+
+    /// The explorer reads a response of at most 8 MiB, and the values of all
+    /// fields it answers are together at most as long.
+    #[tokio::test]
+    async fn a_response_and_the_values_answered_from_it_are_held_to_a_size() {
+        let mib = 1024 * 1024;
+        let long = explorer_of(json!("x".repeat(8 * mib))).await;
+        let refused = ask(&long, &["$.none"]).await.err().expect("refused");
+        assert!(refused.to_string().contains("8 MiB"), "{refused}");
+
+        let order = json!({"a": "x".repeat(4 * mib), "b": {"b": "x".repeat(2 * mib)}});
+        let explorer = explorer_of(order).await;
+        for fields in [vec!["$.a"], vec!["$.a", "$.b"], vec!["$..b"]] {
+            assert!(ask(&explorer, &fields).await.is_ok(), "{fields:?}");
+        }
+        for fields in [vec!["$.a", "$['a']"], vec!["$.a", "$..b"]] {
+            let refused = ask(&explorer, &fields).await.err().expect("refused");
+            assert!(refused.to_string().contains("together"), "{refused}");
+        }
+    }
+
+    /// DEC-53 clause 4: the API answers three fields and the caller selects
+    /// some. It is given those alone, and nothing of the others anywhere in
+    /// the answer. A selector that matches nothing is answered empty.
+    #[tokio::test]
+    async fn an_answer_holds_only_the_fields_the_caller_selected() {
+        let explorer = explorer_of(json!({
+            "status": "shipped",
+            "customer": {"city": "Lyon", "phone": "unselected-phone"},
+            "note": "unselected-note",
+        }))
+        .await;
         for (fields, expected) in [
             (vec!["$.status"], json!({"$.status": ["shipped"]})),
             (
@@ -388,24 +486,26 @@ mod tests {
             (vec!["$.absent"], json!({"$.absent": []})),
             (vec![], json!({})),
         ] {
-            let answer = explorer
-                .explore(
-                    ApiExplorerRequest {
-                        execution_id: "exec-1".to_string(),
-                        api_spec_id,
-                        operation_id: "getOrder".to_string(),
-                        parameters: json!({}),
-                        fields: fields.iter().map(|field| field.to_string()).collect(),
-                        include_hateoas_hints: true,
-                    },
-                    Some("user-token"),
-                    None,
-                )
-                .await
-                .expect("explored");
+            let answer = ask(&explorer, &fields).await.expect("explored");
             assert_eq!(answer.sliced_data, expected, "{fields:?}");
             let whole = serde_json::to_string(&answer).expect("an answer");
             assert!(!whole.contains("unselected"), "{fields:?}: {whole}");
         }
+    }
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::*;
+
+    #[test]
+    fn fields_are_held_to_their_number_and_shape() {
+        let fields = |n: usize| vec!["$.items[*].id".to_string(); n];
+        assert!(check_fields(&fields(MAX_FIELDS)).is_ok());
+        assert!(check_fields(&fields(MAX_FIELDS + 1)).is_err());
+        let refused = check_fields(&["$.id".to_string(), ".a".repeat(129)])
+            .expect_err("a path too long")
+            .to_string();
+        assert!(refused.contains("field 2"), "{refused}");
     }
 }

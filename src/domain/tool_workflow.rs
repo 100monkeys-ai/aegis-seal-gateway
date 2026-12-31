@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::domain::api_spec::ApiSpecId;
+use crate::domain::{response_path, template_shape};
 use crate::infrastructure::errors::GatewayError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -57,6 +58,7 @@ impl ToolWorkflow {
                 "ToolWorkflow.input_schema must be a JSON schema object".to_string(),
             ));
         }
+        check_steps(&steps)?;
 
         Ok(Self {
             id: WorkflowId::new(),
@@ -69,6 +71,37 @@ impl ToolWorkflow {
             tenant_id: None,
         })
     }
+}
+
+/// Whether every step's templates and extractors have a shape the gateway
+/// takes ([`template_shape`], [`response_path`]). Asked when a workflow is
+/// made, and again when a stored one runs.
+pub fn check_steps(steps: &[WorkflowStep]) -> Result<(), GatewayError> {
+    for step in steps {
+        if let Some(why) = template_shape::refusal(&step.body_template) {
+            return Err(GatewayError::Validation(format!(
+                "step '{}': {why}",
+                step.name
+            )));
+        }
+        for (name, template) in &step.path_parameters {
+            if let Some(why) = template_shape::refusal(template) {
+                return Err(GatewayError::Validation(format!(
+                    "step '{}', path parameter '{name}': {why}",
+                    step.name
+                )));
+            }
+        }
+        for (key, path) in &step.extractors {
+            if let Some(why) = response_path::refusal(path) {
+                return Err(GatewayError::Validation(format!(
+                    "step '{}', extractor '{key}': {why}",
+                    step.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -102,6 +135,44 @@ pub struct ToolWorkflowSummary {
 mod tests {
     use super::*;
     use crate::domain::ApiSpecId;
+
+    #[test]
+    fn a_workflow_is_held_to_the_shape_of_its_templates_and_paths() {
+        let made = |template: &str, path: &str, parameter: &str| {
+            ToolWorkflow::new(
+                "name".to_string(),
+                "desc".to_string(),
+                serde_json::json!({"type":"object"}),
+                ApiSpecId::new(),
+                vec![WorkflowStep {
+                    name: "first".to_string(),
+                    operation_id: "items".to_string(),
+                    path_parameters: HashMap::from([("id".to_string(), parameter.to_string())]),
+                    body_template: template.to_string(),
+                    extractors: HashMap::from([("id".to_string(), path.to_string())]),
+                    on_error: StepErrorPolicy::AbortWorkflow,
+                }],
+            )
+        };
+        assert!(made(
+            r#"{"id": "{{input.id}}"}"#,
+            "$.items[0].id",
+            "{{input.id}}"
+        )
+        .is_ok());
+        for (template, path, parameter) in [
+            ("{{> part}}", "$.id", "1"),
+            ("{{#if a}}".repeat(33).as_str(), "$.id", "1"),
+            ("{}", ".a".repeat(129).as_str(), "1"),
+            ("{}", "$.items[?(@.a==@.b)]", "1"),
+            ("{}", "$.id", "{{> part}}"),
+        ] {
+            let refused = made(template, path, parameter)
+                .expect_err("refused")
+                .to_string();
+            assert!(refused.contains("step 'first'"), "{refused}");
+        }
+    }
 
     #[test]
     fn workflow_requires_non_empty_steps() {

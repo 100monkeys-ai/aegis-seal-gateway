@@ -14,6 +14,7 @@ pub mod openapi;
 pub mod persistence;
 pub mod seal;
 pub mod security_contexts;
+pub mod template_rendering;
 #[cfg(test)]
 pub mod test_tokens;
 pub mod token_validation;

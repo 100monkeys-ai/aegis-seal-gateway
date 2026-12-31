@@ -2,17 +2,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use handlebars::Handlebars;
 use serde_json::{json, Value};
 
 use crate::application::credential_resolver::{CredentialResolver, CredentialScope};
 use crate::domain::{
-    ApiSpecRepository, CredentialResolutionPath, GatewayEvent, StepErrorPolicy, ToolWorkflow,
-    ToolWorkflowRepository, WorkflowId,
+    check_steps, response_path, ApiSpecRepository, CredentialResolutionPath, GatewayEvent,
+    StepErrorPolicy, ToolWorkflow, ToolWorkflowRepository, WorkflowId,
 };
 use crate::infrastructure::errors::{GatewayError, RefusalCode};
 use crate::infrastructure::http_client::HttpClient;
 use crate::infrastructure::persistence::EventStore;
+use crate::infrastructure::template_rendering::{self, NotRendered};
 
 #[derive(Clone)]
 pub struct WorkflowEngine {
@@ -83,6 +83,8 @@ impl WorkflowEngine {
         tenant_id: Option<&str>,
         max_response_size: Option<u64>,
     ) -> Result<Value, GatewayError> {
+        // A workflow stored before its shape was checked is checked here.
+        check_steps(&workflow.steps)?;
         let started = Instant::now();
         self.event_store
             .append_event(
@@ -171,10 +173,6 @@ impl WorkflowEngine {
         let mut state = HashMap::<String, Value>::new();
         state.insert("input".to_string(), input);
 
-        let handlebars = Handlebars::new();
-        // A path's values are encoded for a URL, not escaped for HTML.
-        let mut path_templates = Handlebars::new();
-        path_templates.register_escape_fn(handlebars::no_escape);
         let mut last_response = json!({});
 
         for step in &workflow.steps {
@@ -190,11 +188,14 @@ impl WorkflowEngine {
             let body_context = json!({ "state": state, "input": state.get("input").cloned().unwrap_or(json!({})) });
             let mut path_values = HashMap::new();
             for (name, template) in &step.path_parameters {
-                let value = path_templates.render_template(template, &body_context)?;
+                // A path's values are encoded for a URL, not escaped for HTML.
+                let value = template_rendering::render_unescaped(template, &body_context)
+                    .map_err(|e| not_rendered(&step.name, e))?;
                 path_values.insert(name.clone(), value);
             }
             let op = op.filled(&path_values)?;
-            let rendered_body = handlebars.render_template(&step.body_template, &body_context)?;
+            let rendered_body = template_rendering::render(&step.body_template, &body_context)
+                .map_err(|e| not_rendered(&step.name, e))?;
             let body_value: Value = serde_json::from_str(&rendered_body).map_err(|e| {
                 GatewayError::Validation(format!(
                     "step '{}' template did not render valid JSON: {e}",
@@ -335,7 +336,7 @@ impl WorkflowEngine {
         state: &mut HashMap<String, Value>,
     ) -> Result<(), GatewayError> {
         for (key, path) in extractors {
-            let values = jsonpath_lib::select(response, path).map_err(|e| {
+            let values = response_path::select(response, path).map_err(|e| {
                 GatewayError::Validation(format!("invalid extractor '{path}': {e}"))
             })?;
             if let Some(first) = values.first() {
@@ -350,6 +351,14 @@ impl WorkflowEngine {
         id: WorkflowId,
     ) -> Result<Option<ToolWorkflow>, GatewayError> {
         self.workflows.find_by_id(id).await
+    }
+}
+
+/// Why a template of the step `step` gave no text.
+fn not_rendered(step: &str, why: NotRendered) -> GatewayError {
+    match why {
+        NotRendered::Refused(why) => GatewayError::Validation(format!("step '{step}': {why}")),
+        NotRendered::Failed(e) => e.into(),
     }
 }
 

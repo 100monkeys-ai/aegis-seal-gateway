@@ -6,9 +6,11 @@ pub mod config_manifest;
 pub mod events;
 pub mod remote_mcp;
 pub mod repositories;
+pub mod response_path;
 pub mod seal;
 pub mod security_context;
 pub mod sensitive;
+pub mod template_shape;
 pub mod tool_workflow;
 
 pub use acting::*;

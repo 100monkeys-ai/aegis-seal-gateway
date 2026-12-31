@@ -124,7 +124,7 @@ impl Api {
         )
         .unwrap();
         self.engine
-            .invoke("exec-1", &workflow, json!({}), None, false, None)
+            .invoke("exec-1", &workflow, json!({}), None, false, None, None)
             .await
     }
 
@@ -225,4 +225,36 @@ async fn the_explorer_fills_the_path_from_its_parameters() {
         "{answer:?}"
     );
     assert!(api.paths().is_empty());
+}
+
+/// A workflow stored before its templates had limits is refused before its
+/// first call, and the answer names the step.
+#[tokio::test]
+async fn a_stored_workflow_with_a_refused_template_calls_nothing() {
+    let api = Api::creating("run-7").await;
+    let steps = json!([{
+        "name": "create_run",
+        "operation_id": "create_run",
+        "body_template": "{}",
+        "extractors": {},
+        "on_error": "AbortWorkflow",
+    }]);
+    let mut workflow = ToolWorkflow::new(
+        "plan".to_string(),
+        String::new(),
+        json!({"type": "object"}),
+        api.spec.id,
+        serde_json::from_value(steps).unwrap(),
+    )
+    .unwrap();
+    workflow.steps[0].body_template = "{{> part}}".to_string();
+    let answer = api
+        .engine
+        .invoke("exec-1", &workflow, json!({}), None, false, None, None)
+        .await;
+    assert!(
+        matches!(&answer, Err(GatewayError::Validation(message)) if message.contains("create_run")),
+        "{answer:?}"
+    );
+    assert!(api.paths().is_empty(), "{:?}", api.paths());
 }

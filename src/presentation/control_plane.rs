@@ -3,6 +3,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 use crate::domain::{
     ApiSpec, ApiSpecId, Capability, CredentialResolutionPath, EphemeralCliTool, GatewayEvent,
@@ -16,6 +17,10 @@ use crate::presentation::state::AppState;
 use crate::presentation::tenant_scope::{
     change, claim, ensure_workflow_spec, reach, read, session_reach, Reach,
 };
+
+/// Two specs are fetched and stored at a time, and a further one waits: each
+/// is up to 32 MiB, and several times that once it is parsed.
+static SPEC_PLACES: Semaphore = Semaphore::const_new(2);
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct RegisterSpecRequest {
@@ -73,17 +78,23 @@ pub async fn register_spec(
         }
     }
 
-    let raw_spec = if let Some(inline) = req.inline_json {
-        inline
+    // The place is kept until the spec is stored.
+    let (raw_spec, _place) = if let Some(inline) = req.inline_json {
+        (inline, None)
     } else if let Some(url) = req.source_fetch_url {
         // The registrar names the URL, so it is fetched under the address,
         // redirect and proxy rules of the API client (zaru ITEM-1527), not
         // with a default client that dials anything and follows redirects.
-        HttpClient::new()
+        let place = SPEC_PLACES
+            .acquire()
+            .await
+            .map_err(|e| error_response(GatewayError::Internal(e.to_string())))?;
+        let spec = HttpClient::new()
             .map_err(error_response)?
             .get_json(&url)
             .await
-            .map_err(error_response)?
+            .map_err(error_response)?;
+        (spec, Some(place))
     } else {
         return Err(error_response(GatewayError::Validation(
             "provide inline_json or source_fetch_url".to_string(),
@@ -1088,6 +1099,11 @@ pub fn error_response(err: GatewayError) -> (StatusCode, Json<Value>) {
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": message})),
         ),
+        GatewayError::Refused {
+            code: RefusalCode::RemoteToolError,
+            message,
+            ..
+        } => (StatusCode::BAD_GATEWAY, Json(json!({"error": message}))),
         GatewayError::Seal { code, message } => seal_refusal(code, message),
         GatewayError::ResponseTooLarge { .. } => {
             seal_refusal(SealCode::NoMatchingCapability, err.to_string())
@@ -1098,5 +1114,64 @@ pub fn error_response(err: GatewayError) -> (StatusCode, Json<Value>) {
             Json(json!({"error": err.to_string()})),
         ),
         fault => fault_response(&fault),
+    }
+}
+
+#[cfg(test)]
+mod spec_place_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::domain::CredentialRef;
+    use crate::infrastructure::test_tokens::gateway_config_trusting_test_keys;
+
+    #[tokio::test]
+    async fn a_third_spec_waits_until_one_of_two_is_done() {
+        let dir = std::env::temp_dir().join(format!("gw-spec-places-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let database = format!("sqlite://{}", dir.join("gateway.db").display());
+        let (state, _jti) = crate::build_state(gateway_config_trusting_test_keys(&database))
+            .await
+            .expect("build state");
+        // Refused at once when its turn comes: it names a private address.
+        let request = RegisterSpecRequest {
+            name: "items".to_string(),
+            base_url: "https://api.example.com".to_string(),
+            source_url: None,
+            inline_json: None,
+            source_fetch_url: Some("https://127.0.0.1:1/openapi.json".to_string()),
+            credential_path: CredentialResolutionPath::StaticRef(CredentialRef {
+                key: "items".to_string(),
+            }),
+        };
+        let registrar = TenantContext::new(None, true);
+
+        let both = SPEC_PLACES.acquire_many(2).await.expect("places");
+        let registering = register_spec(State(state), Extension(registrar), Json(request));
+        tokio::pin!(registering);
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut registering).await;
+        assert!(early.is_err(), "it did not wait: {early:?}");
+
+        drop(both);
+        let (status, _) = registering.await.expect_err("a private address");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod refusal_answer_tests {
+    use super::*;
+
+    /// An API that fails the gateway is no fault of the gateway's own.
+    #[test]
+    fn an_apis_failure_is_answered_as_a_bad_gateway() {
+        let message = "The API's answer is larger than the 8 MiB the gateway reads.";
+        let (status, Json(body)) = error_response(GatewayError::refused(
+            RefusalCode::RemoteToolError,
+            message,
+        ));
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"], message);
     }
 }

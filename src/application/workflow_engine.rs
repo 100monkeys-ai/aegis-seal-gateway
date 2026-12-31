@@ -41,7 +41,7 @@ impl WorkflowEngine {
     }
 
     /// `max_response_size` is the most bytes each API response may have, from
-    /// the capability the call runs under; `None` is no limit.
+    /// the capability the call runs under; `None` leaves the client's own.
     #[allow(clippy::too_many_arguments)]
     pub async fn invoke_by_name(
         &self,
@@ -245,6 +245,13 @@ impl WorkflowEngine {
                         _ if matches!(err, GatewayError::ResponseTooLarge { .. }) => true,
                         StepErrorPolicy::AbortWorkflow => true,
                         StepErrorPolicy::Continue => false,
+                        // Over the client's own limit: a further call would
+                        // run the operation again, for the same answer.
+                        StepErrorPolicy::RetryN(_)
+                            if matches!(err, GatewayError::Refused { .. }) =>
+                        {
+                            true
+                        }
                         StepErrorPolicy::RetryN(retries) => {
                             let mut attempt = 0u8;
                             let mut success = false;
@@ -266,7 +273,10 @@ impl WorkflowEngine {
                                         success = true;
                                         break;
                                     }
-                                    Err(refused @ GatewayError::ResponseTooLarge { .. }) => {
+                                    Err(
+                                        refused @ (GatewayError::ResponseTooLarge { .. }
+                                        | GatewayError::Refused { .. }),
+                                    ) => {
                                         err = refused;
                                         break;
                                     }
@@ -404,12 +414,15 @@ mod response_size_tests {
 
     /// An OpenBao and an API in one, whose every operation answers a JSON body
     /// of `ANSWER_BYTES`, and the count of calls the API got. While the flag is
-    /// set, the next call takes it down and gets a body that is no JSON.
-    async fn upstream() -> (String, Arc<AtomicUsize>, Arc<AtomicBool>) {
+    /// set, the next call takes it down and gets a body that is no JSON. The
+    /// number is the bytes of a JSON body from then on.
+    async fn upstream() -> (String, Arc<AtomicUsize>, Arc<AtomicBool>, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = calls.clone();
         let no_json_next = Arc::new(AtomicBool::new(false));
         let no_json = no_json_next.clone();
+        let answer_bytes = Arc::new(AtomicUsize::new(ANSWER_BYTES as usize));
+        let bytes = answer_bytes.clone();
         let app = axum::Router::new()
             .route(
                 "/api/items",
@@ -418,7 +431,8 @@ mod response_size_tests {
                     if no_json.swap(false, Ordering::SeqCst) {
                         return "oops".into_response();
                     }
-                    let padding = "a".repeat(ANSWER_BYTES as usize - r#"{"a":""}"#.len());
+                    let bytes = bytes.load(Ordering::SeqCst);
+                    let padding = "a".repeat(bytes - r#"{"a":""}"#.len());
                     axum::Json(json!({ "a": padding })).into_response()
                 }),
             )
@@ -428,7 +442,8 @@ mod response_size_tests {
             .expect("bind");
         let address = listener.local_addr().expect("addr");
         tokio::spawn(async move { axum::serve(listener, app).await });
-        (format!("http://{address}"), calls, no_json_next)
+        let url = format!("http://{address}");
+        (url, calls, no_json_next, answer_bytes)
     }
 
     /// A response over the limit refuses the call, whatever the step's
@@ -438,7 +453,7 @@ mod response_size_tests {
         let dir = std::env::temp_dir().join(format!("gw-response-size-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let database = format!("sqlite://{}", dir.join("gateway.db").display());
-        let (url, calls, no_json_next) = upstream().await;
+        let (url, calls, no_json_next, answer_bytes) = upstream().await;
         let mut config = gateway_config_trusting_test_keys(&database);
         config.openbao_addr = Some(url.clone());
         config.openbao_token = Some("openbao-test-token".to_string());
@@ -523,6 +538,28 @@ mod response_size_tests {
             "{answer:?}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), before + 2);
+
+        // An answer over the client's own limit is not asked for again. It is
+        // the API's failure, so a step that goes on after one goes on.
+        answer_bytes.store(8 * 1024 * 1024 + 1, Ordering::SeqCst);
+        for no_json_first in [false, true] {
+            no_json_next.store(no_json_first, Ordering::SeqCst);
+            let before = calls.load(Ordering::SeqCst);
+            let answer = run(StepErrorPolicy::RetryN(3), None).await;
+            assert!(
+                matches!(answer, Err(GatewayError::Refused { .. })),
+                "{answer:?}"
+            );
+            let asked = calls.load(Ordering::SeqCst) - before;
+            assert_eq!(asked, 1 + usize::from(no_json_first));
+        }
+        let answer = run(StepErrorPolicy::AbortWorkflow, None).await;
+        assert!(
+            matches!(answer, Err(GatewayError::Refused { .. })),
+            "{answer:?}"
+        );
+        let answer = run(StepErrorPolicy::Continue, None).await;
+        assert!(answer.is_ok(), "{answer:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -11,7 +11,6 @@ use serde_json::{json, Value};
 
 use crate::application::api_operations::{
     ApiAnswer, ApiOperationCall, ApiOperationService, HandedConnection, RegistrationOwner,
-    MAX_API_ANSWER,
 };
 use crate::application::CredentialResolver;
 use crate::domain::{
@@ -19,7 +18,7 @@ use crate::domain::{
     OperationSpec, SensitiveString, SpecForCalls,
 };
 use crate::infrastructure::errors::{GatewayError, RefusalCode};
-use crate::infrastructure::http_client::HttpClient;
+use crate::infrastructure::http_client::{HttpClient, MAX_ANSWER_BYTES};
 use crate::infrastructure::test_tokens::gateway_config_trusting_test_keys;
 
 use RegistrationOwner::{Platform, Workspace};
@@ -464,7 +463,7 @@ async fn the_providers_words_are_short_and_hold_no_credential() {
 #[tokio::test]
 async fn an_answer_over_the_limit_is_refused() {
     let quoted = |bytes: usize| format!("\"{}\"", "x".repeat(bytes - 2));
-    let limit = MAX_API_ANSWER as usize;
+    let limit = MAX_ANSWER_BYTES as usize;
     let forge = Forge::answering(200, quoted(limit)).await;
     forge.read().await.expect("an answer at the limit");
     let forge = Forge::answering(200, quoted(limit + 1)).await;

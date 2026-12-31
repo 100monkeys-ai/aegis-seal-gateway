@@ -18,7 +18,15 @@ use serde_json::Value;
 
 use crate::application::remote_mcp::transport::{is_public, PublicOnlyResolver};
 use crate::domain::SensitiveString;
-use crate::infrastructure::errors::GatewayError;
+use crate::infrastructure::errors::{GatewayError, RefusalCode};
+
+/// The most bytes of an API's answer that are read, whatever a capability
+/// allows; the remote MCP client reads as much.
+pub const MAX_ANSWER_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The most bytes of a spec that are read. Published ones pass 8 MiB:
+/// GitHub's has 14.7 MB.
+const MAX_SPEC_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct HttpClient {
@@ -117,38 +125,58 @@ impl HttpClient {
     }
 
     /// The body of `resp`, as it arrives. One of more than `max` bytes is
-    /// refused with `too_large`: before it is read when its length says so,
-    /// else at the chunk that passes `max`, which is not kept.
+    /// refused as `too_large` says, which is given the length the answer
+    /// states: before it is read when that length says so, else at the chunk
+    /// that passes `max`, which is not kept.
     async fn read_body(
         mut resp: reqwest::Response,
-        max: Option<u64>,
-        too_large: fn(u64) -> GatewayError,
+        max: u64,
+        too_large: impl Fn(Option<u64>) -> GatewayError,
     ) -> Result<Vec<u8>, GatewayError> {
-        let check = |bytes: u64| match max {
-            Some(max) if bytes > max => Err(too_large(max)),
-            _ => Ok(()),
-        };
-        check(resp.content_length().unwrap_or(0))?;
+        let stated = resp.content_length();
+        if stated.is_some_and(|bytes| bytes > max) {
+            return Err(too_large(stated));
+        }
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await? {
-            check((body.len() + chunk.len()) as u64)?;
+            if (body.len() + chunk.len()) as u64 > max {
+                return Err(too_large(stated));
+            }
             body.extend_from_slice(&chunk);
         }
         Ok(body)
     }
 
+    /// That `what` is over this client's own limit of `max` bytes, and its
+    /// size when the server states one.
+    fn over_own_limit(what: &str, max: u64, stated: Option<u64>) -> String {
+        let size = stated
+            .map(|bytes| format!(" (it has {bytes} bytes)"))
+            .unwrap_or_default();
+        let max = max / (1024 * 1024);
+        format!("{what} is larger than the {max} MiB the gateway reads{size}.")
+    }
+
     /// Fetch a JSON document (a spec's `source_fetch_url`) under the same
-    /// rules as [`HttpClient::execute`].
+    /// rules as [`HttpClient::execute`], of at most [`MAX_SPEC_BYTES`].
     pub async fn get_json(&self, url: &str) -> Result<Value, GatewayError> {
         let url = self.checked_url(url)?;
         let resp = self.client.get(url).send().await?;
         Self::refuse_redirect(resp.status())?;
-        let bytes = resp.bytes().await?;
+        let bytes = Self::read_body(resp, MAX_SPEC_BYTES, |stated| {
+            let over = Self::over_own_limit("The spec", MAX_SPEC_BYTES, stated);
+            GatewayError::Validation(format!(
+                "{over} Register one with only the operations you need."
+            ))
+        })
+        .await?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// Call an API operation and read its JSON answer. With `max_response`,
-    /// an answer of more bytes is refused, and no more than that is held.
+    /// an answer of more bytes is refused, and no more than that is held. One
+    /// over [`MAX_ANSWER_BYTES`] always is: the API's failure, not the
+    /// refusal of a policy.
     pub async fn execute(
         &self,
         method: &str,
@@ -160,8 +188,21 @@ impl HttpClient {
         let resp = self.send(method, url, headers, body).await?;
         Self::refuse_redirect(resp.status())?;
         let status = resp.status().as_u16();
-        let bytes =
-            Self::read_body(resp, max_response, GatewayError::response_too_large).await?;
+        let bytes = match max_response.filter(|max| *max <= MAX_ANSWER_BYTES) {
+            Some(max) => {
+                Self::read_body(resp, max, |_| GatewayError::response_too_large(max)).await?
+            }
+            None => {
+                Self::read_body(resp, MAX_ANSWER_BYTES, |stated| {
+                    let over = Self::over_own_limit("The API's answer", MAX_ANSWER_BYTES, stated);
+                    GatewayError::refused(
+                        RefusalCode::RemoteToolError,
+                        format!("{over} Ask for less at once, for example one page."),
+                    )
+                })
+                .await?
+            }
+        };
         if bytes.is_empty() {
             Ok((status, serde_json::json!({})))
         } else {
@@ -179,12 +220,13 @@ impl HttpClient {
         url: &str,
         headers: &[(String, SensitiveString)],
         body: Option<Value>,
-        max: Option<u64>,
+        max: u64,
         too_large: fn(u64) -> GatewayError,
     ) -> Result<(u16, Vec<u8>), GatewayError> {
         let resp = self.send(method, url, headers, body).await?;
         let status = resp.status().as_u16();
-        Ok((status, Self::read_body(resp, max, too_large).await?))
+        let body = Self::read_body(resp, max, |_| too_large(max)).await?;
+        Ok((status, body))
     }
 
     async fn send(
@@ -596,5 +638,127 @@ mod tests {
             matches!(refused, Err(GatewayError::ResponseTooLarge { .. })),
             "{refused:?}"
         );
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    /// An answer whose end is the connection's.
+    const UNSTATED: &str = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n";
+
+    fn stating(bytes: usize) -> String {
+        format!("HTTP/1.1 200 OK\r\ncontent-length: {bytes}\r\nconnection: close\r\n\r\n")
+    }
+
+    /// `{"ok":true}` and blanks after it, `bytes` in all.
+    fn padded(bytes: usize) -> Vec<u8> {
+        let mut body = br#"{"ok":true}"#.to_vec();
+        body.resize(bytes, b' ');
+        body
+    }
+
+    /// The URL of a server that answers `head` and `body`.
+    async fn sending(head: &str, body: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let head = head.to_string();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        format!("http://{address}/v1/items")
+    }
+
+    #[tokio::test]
+    async fn an_api_answer_is_read_up_to_a_fixed_limit() {
+        const LIMIT: usize = 8 * MIB;
+        let more = Some(64 * MIB as u64);
+        let client = HttpClient::loopback_for_tests().expect("client");
+        let url = sending(UNSTATED, padded(LIMIT)).await;
+        for max in [None, more] {
+            let (_, body) = client
+                .execute("GET", &url, &[], None, max)
+                .await
+                .expect("an answer within the limit");
+            assert_eq!(body["ok"], true, "{max:?}");
+        }
+
+        let stated = stating(LIMIT + 1);
+        for (head, bytes) in [
+            (UNSTATED, LIMIT + 1),
+            (UNSTATED, 64 * MIB),
+            (stated.as_str(), LIMIT + 1),
+        ] {
+            let url = sending(head, padded(bytes)).await;
+            for max in [None, more] {
+                let refused = client.execute("GET", &url, &[], None, max).await;
+                let Err(GatewayError::Refused { code, message, .. }) = &refused else {
+                    panic!("{head}{bytes}, {max:?}: {refused:?}");
+                };
+                assert_eq!(*code, RefusalCode::RemoteToolError);
+                assert!(message.contains("8 MiB"), "{message}");
+                assert_eq!(message.contains("8388609 bytes"), head == stated);
+            }
+            // A capability's own lower limit is the one that refuses.
+            let refused = client.execute("GET", &url, &[], None, Some(1000)).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(GatewayError::ResponseTooLarge { max_bytes: 1000 })
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_spec_is_read_up_to_a_fixed_limit() {
+        const LIMIT: usize = 32 * MIB;
+        let client = HttpClient::loopback_for_tests().expect("client");
+        let url = sending(UNSTATED, padded(LIMIT)).await;
+        let spec = client
+            .get_json(&url)
+            .await
+            .expect("a spec within the limit");
+        assert_eq!(spec["ok"], true);
+
+        let stated = stating(LIMIT + 1);
+        for (head, bytes) in [
+            (UNSTATED, LIMIT + 1),
+            (UNSTATED, 64 * MIB),
+            (stated.as_str(), LIMIT + 1),
+        ] {
+            let url = sending(head, padded(bytes)).await;
+            let refused = client.get_json(&url).await;
+            let Err(GatewayError::Validation(message)) = &refused else {
+                panic!("{head}{bytes}: {refused:?}");
+            };
+            assert!(message.contains("32 MiB"), "{message}");
+            assert_eq!(message.contains("33554433 bytes"), head == stated);
+        }
+    }
+
+    /// 148 bytes that unpack to 100,011: `{"ok":true}` and blanks. This client
+    /// unpacks nothing; one that does must hold the limit to what it unpacks.
+    #[tokio::test]
+    async fn a_compressed_answer_does_not_pass_the_limit() {
+        let packed: Vec<u8> = [
+            &[31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 237, 193, 49, 13, 0, 32][..],
+            &[12, 0, 48, 43, 100, 50, 240, 179, 139, 131, 132, 192, 181],
+            &[224, 29, 27, 28, 109, 43, 230, 136, 190, 215, 201, 219],
+            &[0; 96],
+            &[128, 111, 61, 93, 243, 122, 128, 171, 134, 1, 0],
+        ]
+        .concat();
+        assert_eq!(packed.len(), 148);
+        let head = "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 148\r\nconnection: close\r\n\r\n";
+        let url = sending(head, packed).await;
+        let client = HttpClient::loopback_for_tests().expect("client");
+        let answer = client.execute("GET", &url, &[], None, Some(1000)).await;
+        assert!(answer.is_err(), "{answer:?}");
     }
 }

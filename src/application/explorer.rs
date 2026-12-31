@@ -152,7 +152,7 @@ impl ExplorerService {
         let (status, response) = self
             .http_client
             // The explorer runs under no security context, so no capability
-            // limits what it reads.
+            // limits what it reads: the client's own limit alone holds.
             .execute(
                 &operation.method,
                 &url,

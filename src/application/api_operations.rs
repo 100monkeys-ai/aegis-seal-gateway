@@ -22,10 +22,7 @@ use crate::domain::{
     SpecForCalls,
 };
 use crate::infrastructure::errors::{GatewayError, RefusalCode};
-use crate::infrastructure::http_client::HttpClient;
-
-/// The largest answer of an API that is read: 8 MiB.
-pub const MAX_API_ANSWER: u64 = 8 * 1024 * 1024;
+use crate::infrastructure::http_client::{HttpClient, MAX_ANSWER_BYTES};
 
 /// How much of a provider's own words is relayed, in characters.
 const MAX_WORDS: usize = 300;
@@ -163,7 +160,7 @@ impl ApiOperationService {
                 &url,
                 &headers,
                 Some(rest),
-                Some(MAX_API_ANSWER),
+                MAX_ANSWER_BYTES,
                 answer_too_large,
             )
             .await

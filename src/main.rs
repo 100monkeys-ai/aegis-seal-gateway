@@ -323,10 +323,17 @@ async fn build_state_dialling(
         credential_resolver,
         event_store.clone(),
     );
-    let remote_mcp = Arc::new(application::RemoteMcpEngine::new(
+    let mut remote_mcp = application::RemoteMcpEngine::new(
         config.mcp_servers.clone(),
         application::remote_mcp::transport::McpHttpClient::new(address_policy)?,
-    ));
+    );
+    if let Some(private) = &config.private_mcp_server {
+        remote_mcp = remote_mcp.with_private_server(
+            private.server.clone(),
+            application::remote_mcp::transport::McpHttpClient::for_private_server(private)?,
+        );
+    }
+    let remote_mcp = Arc::new(remote_mcp);
     let invocation = InvocationService::new(
         workflow_engine,
         cli_engine,

@@ -84,3 +84,5 @@ protoc-bin-vendored = "3.0"
 tower = { version = "0.5", features = ["util"] }
 # Generates the throwaway certificate the gRPC TLS tests serve (src/main.rs).
 rcgen = "0.14"
+# Serves the private MCP server's tests over TLS (src/application/remote_mcp/tests/private.rs).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

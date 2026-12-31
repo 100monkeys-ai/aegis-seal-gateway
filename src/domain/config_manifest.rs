@@ -41,6 +41,10 @@ pub struct SealGatewayConfigSpec {
     /// G1), registered as data.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<GatewayMcpServerConfig>,
+    /// The one private platform server (AEGIS ADR-132, DEC-132 clause 13).
+    /// A list so that a second entry is refused by name; it holds at most one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_mcp_servers: Vec<GatewayPrivateMcpServerConfig>,
     /// Global security contexts declared as data. The configuration owns
     /// them: they are upserted at startup, removed once no longer declared,
     /// and the management API cannot create or change one of their names.
@@ -90,6 +94,22 @@ pub struct GatewayMcpServerConfig {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+/// The private platform server's entry. No value here is read from the
+/// environment, and an unknown field is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayPrivateMcpServerConfig {
+    pub name: String,
+    /// `https://<name>:<port>/<path>`.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The one address the name may resolve to.
+    pub address: String,
+    /// The PEM file of the CA its certificate must verify against.
+    pub ca_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

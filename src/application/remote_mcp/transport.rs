@@ -11,6 +11,10 @@
 //! cannot be steered to a private one between the check and the dial;
 //! redirects are not followed, and no proxy from the environment is used.
 //!
+//! One server is the exception (DEC-132 clause 13): the private platform server
+//! the gateway's own configuration names. Its client dials that name, port and
+//! address and no other, over TLS that trusts the configured CA alone.
+//!
 //! The credential is a parameter of each send and is held nowhere here. No
 //! log line or error built here carries it, a header value or the request
 //! body; of the URL only the host. Of a response body only a 5xx answer's
@@ -22,7 +26,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::domain::{CredentialHeader, SensitiveString};
+use crate::domain::{CredentialHeader, PrivateMcpServer, SensitiveString};
 
 /// The version this gateway sends on `initialize` (AEGIS ADR-137 R3).
 pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -96,6 +100,17 @@ pub struct McpReply {
 pub struct McpHttpClient {
     http: reqwest::Client,
     policy: AddressPolicy,
+    /// Set on the private platform server's client: the one name and port it
+    /// dials, in place of `policy`.
+    private: Option<(String, u16)>,
+}
+
+/// How the private platform server's name is resolved.
+#[derive(Debug, Clone)]
+pub(crate) enum Lookup {
+    System,
+    #[cfg(test)]
+    Fixed(Vec<IpAddr>),
 }
 
 impl McpHttpClient {
@@ -110,15 +125,56 @@ impl McpHttpClient {
         Self::build(policy, false)
     }
 
-    fn build(policy: AddressPolicy, pool_idle: bool) -> anyhow::Result<Self> {
+    /// The client for the private platform server, and for nothing else.
+    pub fn for_private_server(private: &PrivateMcpServer) -> anyhow::Result<Self> {
+        let ca = std::fs::read(&private.ca_path)
+            .map_err(|e| anyhow::anyhow!("private_mcp_servers.ca_path {}: {e}", private.ca_path))?;
+        Self::private_client(private, &ca, Lookup::System)
+    }
+
+    pub(crate) fn private_client(
+        private: &PrivateMcpServer,
+        ca_pem: &[u8],
+        lookup: Lookup,
+    ) -> anyhow::Result<Self> {
+        let authorities = reqwest::Certificate::from_pem_bundle(ca_pem)?;
+        if authorities.is_empty() {
+            anyhow::bail!(
+                "private_mcp_servers.ca_path {} holds no certificate",
+                private.ca_path
+            );
+        }
+        let mut builder = Self::builder()
+            .https_only(true)
+            .tls_built_in_root_certs(false)
+            .dns_resolver(Arc::new(PinnedResolver {
+                address: private.address,
+                lookup,
+            }));
+        for authority in authorities {
+            builder = builder.add_root_certificate(authority);
+        }
+        Ok(Self {
+            http: builder.build()?,
+            policy: AddressPolicy::PublicOnly,
+            private: Some((private.host().to_string(), private.port())),
+        })
+    }
+
+    /// What every client here keeps: no proxy, no redirect, and the timeouts.
+    fn builder() -> reqwest::ClientBuilder {
         // No proxy from the environment (HTTP_PROXY, HTTPS_PROXY,
         // ALL_PROXY): a proxy resolves the server's name itself, which would
         // skip the public-only resolver and the address rule (aa ITEM-197).
-        let mut builder = reqwest::Client::builder()
+        reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30));
+            .timeout(Duration::from_secs(30))
+    }
+
+    fn build(policy: AddressPolicy, pool_idle: bool) -> anyhow::Result<Self> {
+        let mut builder = Self::builder();
         if !pool_idle {
             builder = builder.pool_max_idle_per_host(0);
         }
@@ -128,11 +184,24 @@ impl McpHttpClient {
         Ok(Self {
             http: builder.build()?,
             policy,
+            private: None,
         })
     }
 
     /// Check a server's URL against the address rule before any dial.
     pub fn check_url(&self, url: &url::Url) -> Result<(), McpTransportError> {
+        if let Some((host, port)) = &self.private {
+            let configured = url.scheme() == "https"
+                && url.host_str() == Some(host.as_str())
+                && url.port_or_known_default() == Some(*port);
+            return if configured {
+                Ok(())
+            } else {
+                Err(McpTransportError::AddressRefused(
+                    "not the private server's configured https name and port".to_string(),
+                ))
+            };
+        }
         match self.policy {
             AddressPolicy::PublicOnly => public_address_allowed(url),
             #[cfg(test)]
@@ -463,6 +532,36 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
                 return Err("the host resolves to no public address".into());
             }
             Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Resolves the private platform server's name, and answers only when every
+/// address it resolves to is the configured one (DEC-132 clause 13).
+struct PinnedResolver {
+    address: IpAddr,
+    lookup: Lookup,
+}
+
+impl reqwest::dns::Resolve for PinnedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let pinned = self.address;
+        let lookup = self.lookup.clone();
+        Box::pin(async move {
+            let resolved: Vec<IpAddr> = match lookup {
+                Lookup::System => tokio::net::lookup_host((host.as_str(), 0))
+                    .await?
+                    .map(|address| address.ip())
+                    .collect(),
+                #[cfg(test)]
+                Lookup::Fixed(addresses) => addresses,
+            };
+            if resolved.is_empty() || resolved.iter().any(|address| *address != pinned) {
+                return Err("the name does not resolve to the configured address alone".into());
+            }
+            let pinned = std::iter::once(SocketAddr::new(pinned, 0));
+            Ok(Box::new(pinned) as reqwest::dns::Addrs)
         })
     }
 }

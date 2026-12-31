@@ -88,11 +88,16 @@ impl Loopback {
         self.seen().iter().filter(|s| s.method == method).count()
     }
 
+    /// The MCP endpoint, for a test that serves it its own way.
+    pub fn router(&self) -> Router {
+        Router::new()
+            .route("/mcp", post(handle))
+            .with_state(self.clone())
+    }
+
     /// Serve on a loopback port; answers the MCP endpoint's URL.
     pub async fn start(&self) -> String {
-        let router = Router::new()
-            .route("/mcp", post(handle))
-            .with_state(self.clone());
+        let router = self.router();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind loopback");

@@ -69,6 +69,15 @@ operations so that a registration can be checked when it is stored.
 - The answer holds the API's status as it came, and no redirect is followed. An
   answer of more than 8 MiB is refused.
 
+## The one private platform server
+
+A registered server is dialled at public addresses only. `private_mcp_servers`
+in the gateway's own configuration may name one exception, `openbao`, by an
+https name, a port, one address and a CA file. The gateway connects only when
+the name resolves to exactly that address and the certificate verifies against
+that CA for that name. A second entry, a range, a wildcard, or a loopback,
+link-local, metadata or public address refuses the start.
+
 ## Configuration
 
 The gateway uses a Kubernetes-style YAML manifest:

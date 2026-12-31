@@ -53,10 +53,46 @@ pub struct GatewayConfig {
     pub trusted_proxies: Vec<crate::domain::client_address::Cidr>,
     /// Remote MCP servers registered as data (AEGIS ADR-132 G1).
     pub mcp_servers: Vec<crate::domain::RemoteMcpServer>,
+    /// The one private platform server (AEGIS DEC-132 clause 13).
+    pub private_mcp_server: Option<crate::domain::PrivateMcpServer>,
     /// The global security contexts `spec.security_contexts` declares.
     pub security_contexts: Vec<crate::domain::SecurityContext>,
     /// The REST APIs `spec.apis` declares.
     pub apis: Vec<crate::domain::ApiSpec>,
+}
+
+/// The private platform server the configuration names, if it names one. A
+/// second entry, or a name `mcp_servers` also registers, refuses the start.
+fn private_mcp_server(
+    entries: &[crate::domain::GatewayPrivateMcpServerConfig],
+    registered: &[crate::domain::RemoteMcpServer],
+) -> anyhow::Result<Option<crate::domain::PrivateMcpServer>> {
+    let entry = match entries {
+        [] => return Ok(None),
+        [entry] => entry,
+        _ => anyhow::bail!(
+            "private_mcp_servers: only one entry is allowed, and there are {}",
+            entries.len()
+        ),
+    };
+    let private = crate::domain::PrivateMcpServer::new(
+        &entry.name,
+        &entry.url,
+        entry.description.clone(),
+        &entry.address,
+        &entry.ca_path,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if registered
+        .iter()
+        .any(|known| known.name == private.server.name)
+    {
+        anyhow::bail!(
+            "private_mcp_servers: the name '{}' is also in mcp_servers",
+            private.server.name
+        );
+    }
+    Ok(Some(private))
 }
 
 impl GatewayConfig {
@@ -91,6 +127,8 @@ impl GatewayConfig {
             }
             mcp_servers.push(server);
         }
+        let private_mcp_server =
+            private_mcp_server(&manifest.spec.private_mcp_servers, &mcp_servers)?;
 
         let security_contexts =
             crate::infrastructure::security_contexts::declared_security_contexts(
@@ -196,6 +234,7 @@ impl GatewayConfig {
             trusted_proxies,
             grpc_tls: manifest.spec.network.grpc_tls,
             mcp_servers,
+            private_mcp_server,
             security_contexts,
             apis,
         })
@@ -204,6 +243,58 @@ impl GatewayConfig {
     pub fn load_or_default() -> anyhow::Result<Self> {
         let manifest = SealGatewayConfigManifest::load_or_default()?;
         Self::from_manifest(manifest)
+    }
+}
+
+#[cfg(test)]
+mod private_mcp_server_tests {
+    use super::*;
+
+    fn read(entries: &str) -> anyhow::Result<Option<crate::domain::PrivateMcpServer>> {
+        let manifest: SealGatewayConfigManifest = serde_norway::from_str(&format!(
+            "apiVersion: seal.100monkeys.ai/v1\nkind: SealGatewayConfig\nmetadata:\n  name: g\nspec:\n{entries}"
+        ))?;
+        private_mcp_server(&manifest.spec.private_mcp_servers, &[])
+    }
+
+    const ENTRY: &str = "    - name: openbao\n      url: https://aegis-openbao-mcp:8443/mcp\n      address: 10.89.0.53\n      ca_path: /etc/aegis/tls/ca.crt\n";
+
+    #[test]
+    fn one_entry_is_read_and_none_is_the_default() {
+        assert!(read("  mcp_servers: []\n").expect("read").is_none());
+        let one = read(&format!("  private_mcp_servers:\n{ENTRY}"))
+            .expect("read")
+            .expect("an entry");
+        assert_eq!(one.server.name, "openbao");
+    }
+
+    #[test]
+    fn a_second_entry_a_range_and_an_unknown_field_refuse_to_start() {
+        let two = read(&format!("  private_mcp_servers:\n{ENTRY}{ENTRY}")).expect_err("refused");
+        assert!(two.to_string().contains("only one"), "{two}");
+        for (from, to) in [
+            ("10.89.0.53", "10.89.0.0/24"),
+            ("10.89.0.53", "\"*\""),
+            ("10.89.0.53", "169.254.169.254"),
+            ("https://", "http://"),
+            ("ca_path", "ca_file"),
+        ] {
+            let entry = ENTRY.replace(from, to);
+            assert!(
+                read(&format!("  private_mcp_servers:\n{entry}")).is_err(),
+                "{to} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_registered_both_ways_refuses_to_start() {
+        let entry: Vec<crate::domain::GatewayPrivateMcpServerConfig> =
+            serde_norway::from_str(ENTRY).expect("entry");
+        let registered =
+            crate::domain::RemoteMcpServer::new("openbao", "https://mcp.example.test/mcp", None)
+                .expect("server");
+        assert!(private_mcp_server(&entry, &[registered]).is_err());
     }
 }
 

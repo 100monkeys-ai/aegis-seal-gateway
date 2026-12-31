@@ -133,6 +133,9 @@ impl Handshake {
 pub struct RemoteMcpEngine {
     servers: HashMap<String, RemoteMcpServer>,
     client: McpHttpClient,
+    /// The one private platform server, with the client that dials it and
+    /// nothing else (AEGIS DEC-132 clause 13).
+    private: Option<(RemoteMcpServer, McpHttpClient)>,
     /// Replaces the one-call client in tests, after the address rule has
     /// already accepted the URL. Production never sets it.
     #[cfg(test)]
@@ -147,9 +150,16 @@ impl RemoteMcpEngine {
                 .map(|server| (server.name.clone(), server))
                 .collect(),
             client,
+            private: None,
             #[cfg(test)]
             handed_observation: None,
         }
+    }
+
+    /// Add the private platform server, dialled by `client` alone.
+    pub fn with_private_server(mut self, server: RemoteMcpServer, client: McpHttpClient) -> Self {
+        self.private = Some((server, client));
+        self
     }
 
     #[cfg(test)]
@@ -162,7 +172,11 @@ impl RemoteMcpEngine {
     }
 
     pub fn is_registered(&self, server: &str) -> bool {
-        self.servers.contains_key(server)
+        self.private_named(server).is_some() || self.servers.contains_key(server)
+    }
+
+    fn private_named(&self, name: &str) -> Option<&(RemoteMcpServer, McpHttpClient)> {
+        self.private.as_ref().filter(|(server, _)| server.name == name)
     }
 
     /// The tools `server` shows the holder of `credential` (its list depends
@@ -174,8 +188,8 @@ impl RemoteMcpEngine {
         server: &str,
         credential: &SensitiveString,
     ) -> Result<Vec<RemoteTool>, GatewayError> {
-        let registered = self.server(server)?;
-        let via = Outbound::Client(&self.client);
+        let (registered, client) = self.server(server)?;
+        let via = Outbound::Client(client);
         self.list_on(&via, registered, credential, &[], false).await
     }
 
@@ -350,8 +364,8 @@ impl RemoteMcpEngine {
         tool: &str,
         arguments: Value,
     ) -> Result<RemoteCallAnswer, GatewayError> {
-        let registered = self.server(server)?;
-        let via = Outbound::Client(&self.client);
+        let (registered, client) = self.server(server)?;
+        let via = Outbound::Client(client);
         self.call_on(&via, registered, credential, &[], tool, arguments, false)
             .await
     }
@@ -390,13 +404,20 @@ impl RemoteMcpEngine {
         })
     }
 
-    fn server(&self, name: &str) -> Result<&RemoteMcpServer, GatewayError> {
-        self.servers.get(name).ok_or_else(|| {
-            GatewayError::refused(
-                RefusalCode::NotFound,
-                format!("Not found: server '{name}'."),
-            )
-        })
+    /// The registered server `name`, and the client that may dial it.
+    fn server(&self, name: &str) -> Result<(&RemoteMcpServer, &McpHttpClient), GatewayError> {
+        if let Some((server, client)) = self.private_named(name) {
+            return Ok((server, client));
+        }
+        self.servers
+            .get(name)
+            .map(|server| (server, &self.client))
+            .ok_or_else(|| {
+                GatewayError::refused(
+                    RefusalCode::NotFound,
+                    format!("Not found: server '{name}'."),
+                )
+            })
     }
 
     /// One request on `handshake`. A 404 is the server's answer, relayed as

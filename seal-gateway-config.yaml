@@ -77,6 +77,16 @@ spec:
   #     url: "https://mcp.example.com/api/mcp"
   #     description: "An example remote MCP server"
 
+  # The one private platform server (AEGIS ADR-132, DEC-132 clause 13): the
+  # OpenBao MCP server on aegis-network. At most one entry. It is dialled only
+  # when its name resolves to exactly this address and its certificate verifies
+  # against this CA for that name. Anything wider refuses the start.
+  # private_mcp_servers:
+  #   - name: "openbao"
+  #     url: "https://aegis-openbao-mcp:8443/mcp"
+  #     address: "10.89.0.253"
+  #     ca_path: "/etc/aegis/tls/ca.crt"
+
   # REST APIs stored for everybody, which a provider registration of the
   # platform names by id. Each call carries its person's own connection for
   # the named provider; no credential is configured here. The OpenAPI text is

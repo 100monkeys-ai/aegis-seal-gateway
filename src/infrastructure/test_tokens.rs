@@ -414,6 +414,7 @@ pub fn gateway_config_trusting_test_keys(
         request_bodies: Default::default(),
         trusted_proxies: Vec::new(),
         mcp_servers: Vec::new(),
+        private_mcp_server: None,
         security_contexts: Vec::new(),
         apis: Vec::new(),
     }

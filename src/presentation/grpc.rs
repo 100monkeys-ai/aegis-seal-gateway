@@ -9,6 +9,7 @@ use crate::infrastructure::auth::{verify_operator, IdentityKind, OperatorIdentit
 use crate::infrastructure::errors::{
     GatewayError, RefusalCode, REFUSAL_CODE_METADATA, RETRY_AFTER_METADATA,
 };
+use crate::presentation::control_plane::error_response;
 use crate::presentation::state::AppState;
 use crate::presentation::tenant_scope::{change, ensure_workflow_spec, reach, read};
 
@@ -933,7 +934,29 @@ fn internal(err: crate::infrastructure::errors::GatewayError) -> Status {
             "database pool acquire timed out — request path starved"
         );
     }
-    Status::internal(err.to_string())
+    match err {
+        // What the caller sent is refused, in words written for the caller.
+        GatewayError::Validation(_)
+        | GatewayError::NotFound(_)
+        | GatewayError::Unauthorized
+        | GatewayError::Forbidden
+        | GatewayError::Conflict(_)
+        | GatewayError::Seal { .. } => Status::internal(err.to_string()),
+        fault => fault_status(fault),
+    }
+}
+
+/// A fault of the gateway as its gRPC status: the sentence and the request id
+/// the HTTP answer gives, which also writes the fault's own words to the log.
+/// The orchestrator shows the message to the agent that made the call.
+fn fault_status(fault: GatewayError) -> Status {
+    let (_, axum::Json(answer)) = error_response(fault);
+    let said = |key: &str| answer[key].as_str().unwrap_or_default().to_string();
+    Status::internal(format!(
+        "{} (request id {})",
+        said("error"),
+        said("request_id")
+    ))
 }
 
 /// A person's credential rides the call only over TLS (AEGIS ADR-132 H8): a
@@ -1436,6 +1459,35 @@ mod invocation_tests {
         let code = status.metadata().get(REFUSAL_CODE_METADATA);
         assert_eq!(code.and_then(|v| v.to_str().ok()), Some("LIMIT_EXCEEDED"));
         assert!(status.message().contains("100 bytes"), "{status:?}");
+    }
+
+    #[test]
+    fn a_fault_is_answered_by_a_sentence_and_a_request_id() {
+        for fault in [
+            GatewayError::Database("no answer from store.inside.example:5432".to_string()),
+            GatewayError::Http("no answer from store.inside.example".to_string()),
+            GatewayError::Serialization("store.inside.example said nothing".to_string()),
+            GatewayError::Internal("store.inside.example is not set".to_string()),
+        ] {
+            let status = internal(fault);
+            assert_eq!(status.code(), tonic::Code::Internal);
+            assert!(!status.message().contains("inside.example"), "{status:?}");
+            let (sentence, id) = status
+                .message()
+                .split_once(" (request id ")
+                .expect("a sentence and a request id");
+            assert!(!sentence.is_empty(), "{status:?}");
+            assert!(
+                uuid::Uuid::parse_str(id.trim_end_matches(')')).is_ok(),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_words_written_for_its_caller() {
+        let status = internal(GatewayError::Validation("'city' is missing".to_string()));
+        assert!(status.message().contains("'city' is missing"), "{status:?}");
     }
 
     #[test]

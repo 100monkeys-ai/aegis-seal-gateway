@@ -7,6 +7,8 @@ mod seal_refusal_tests;
 #[cfg(test)]
 mod seal_replay_tests;
 #[cfg(test)]
+mod security_context_export_tests;
+#[cfg(test)]
 mod tenant_name_namespace_tests;
 #[cfg(test)]
 mod tenant_scope_tests;
@@ -388,6 +390,11 @@ fn build_http_router(state: AppState) -> Router {
             post(upsert_security_context).get(list_security_contexts),
         )
         .route("/v1/security-contexts/{name}", get(get_security_context))
+        // DEC-168 C6 / C7 step 4: kept for one release, then removed (C7.7).
+        .route(
+            "/v1/security-context-export",
+            get(export_tenant_security_contexts),
+        )
         .route("/v1/tools", get(list_tools))
         .route("/v1/explorer", post(explore_api))
         .merge(seal_invoke_routes)

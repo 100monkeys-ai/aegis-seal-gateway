@@ -656,6 +656,29 @@ impl SecurityContextRepository for PostgresStore {
             })
             .collect()
     }
+
+    async fn list_tenant_contexts(&self) -> Result<Vec<SecurityContext>, GatewayError> {
+        let rows = sqlx::query(
+            "SELECT name, capabilities, deny_list, description, tenant_id, cli_egress, source FROM security_contexts WHERE tenant_id IS NOT NULL AND source = 'api' ORDER BY tenant_id, name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(SecurityContext {
+                    source: crate::domain::SecurityContextSource::from_stored(
+                        &row.try_get::<String, _>("source")?,
+                    ),
+                    cli_egress: serde_json::from_str(&row.try_get::<String, _>("cli_egress")?)?,
+                    name: row.try_get("name")?,
+                    capabilities: serde_json::from_str(&row.try_get::<String, _>("capabilities")?)?,
+                    deny_list: serde_json::from_str(&row.try_get::<String, _>("deny_list")?)?,
+                    description: row.try_get("description")?,
+                    tenant_id: row.try_get("tenant_id")?,
+                })
+            })
+            .collect()
+    }
 }
 
 #[async_trait]

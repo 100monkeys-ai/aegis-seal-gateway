@@ -989,6 +989,45 @@ pub async fn get_security_context(
     Ok(Json(json!(context)))
 }
 
+/// The export the orchestrator imports once (AEGIS DEC-168 C6, C7 step 4):
+/// every tenant's own contexts, for the system operator alone. A caller with
+/// a tenant, a tenant's operator, is refused, so no tenant reads another's.
+pub async fn tenant_context_export(
+    caller: Option<&str>,
+    contexts: &dyn crate::domain::SecurityContextRepository,
+) -> Result<Vec<SecurityContext>, GatewayError> {
+    if caller.is_some() {
+        return Err(GatewayError::Forbidden);
+    }
+    contexts.list_tenant_contexts().await
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/security-context-export",
+    tag = "Security Contexts",
+    responses(
+        (status = 200, description = "Every tenant's own security contexts, for the orchestrator's one-time import (DEC-168 C6)"),
+        (status = 403, description = "Not the system operator"),
+        (status = 401, description = "Unauthorized"),
+    ),
+    security(("bearer_jwt" = [])),
+)]
+pub async fn export_tenant_security_contexts(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let exported = tenant_context_export(
+        tenant.tenant_id.as_deref(),
+        state.security_contexts.as_ref(),
+    )
+    .await
+    .map_err(error_response)?;
+    Ok(Json(
+        json!({ "count": exported.len(), "contexts": exported }),
+    ))
+}
+
 fn parse_api_spec_id(input: &str) -> Result<ApiSpecId, GatewayError> {
     let id = uuid::Uuid::parse_str(input)
         .map_err(|e| GatewayError::Validation(format!("invalid api spec id: {e}")))?;

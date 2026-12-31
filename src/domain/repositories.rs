@@ -162,6 +162,10 @@ pub trait SecurityContextRepository: Send + Sync {
     /// Remove the context `name` in `tenant`'s namespace (`None`: the
     /// global one), if there is one.
     async fn delete(&self, tenant: Option<&str>, name: &str) -> Result<(), GatewayError>;
+    /// Every tenant's own contexts (`tenant_id` set, `source = api`), by
+    /// tenant then name, for the operator-only export the orchestrator
+    /// imports once (AEGIS DEC-168 C6, C7 step 4). No global row.
+    async fn list_tenant_contexts(&self) -> Result<Vec<SecurityContext>, GatewayError>;
 }
 
 #[async_trait]

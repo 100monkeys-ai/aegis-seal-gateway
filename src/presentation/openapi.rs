@@ -34,6 +34,7 @@ use crate::presentation::control_plane::{
         crate::presentation::control_plane::upsert_security_context,
         crate::presentation::control_plane::list_security_contexts,
         crate::presentation::control_plane::get_security_context,
+        crate::presentation::control_plane::export_tenant_security_contexts,
         crate::presentation::invocation::invoke_seal,
         crate::presentation::invocation::explore_api,
         crate::update_workflow,

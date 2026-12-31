@@ -69,6 +69,9 @@ spec:
     labels:
       pipeline: aegis-seal-gateway-ci
   spec:
+    # The time a step waits for room counts against the run, and a run that names
+    # no limit ends after 6 hours (AEGIS ADR-015, Update of 2026-12-23).
+    timeout: 12h
     initial_state: START
     states:
       # The steps run one after another, the short ones first: they share one
@@ -94,6 +97,9 @@ spec:
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
@@ -135,6 +141,9 @@ spec:
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             cp -a /workspace/. /src/ && cd /src
             cargo fmt --all -- --check
         env:
@@ -164,6 +173,9 @@ spec:
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
@@ -179,9 +191,11 @@ spec:
           DATABASE_URL: postgres://postgres:postgres@postgres:5432/seal_gateway_test
         volumes:
           - { name: tree, mount_path: /workspace, read_only: true }
-        resources: { cpu: 4000, memory: 8Gi, timeout: 60m }
+        # With its service 4 CPUs (zaru ITEM-1939); the service's size is an estimate.
+        resources: { cpu: 3500, memory: 8Gi, timeout: 60m }
         services:
           - name: postgres
+            resources: { cpu: 500, memory: 1Gi }
             image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/postgres@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811
             env:
               POSTGRES_USER: postgres
@@ -215,6 +229,9 @@ spec:
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
@@ -260,6 +277,9 @@ spec:
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             cp -a /workspace/. /src/ && cd /src
             # Into a root of its own, cached whole: cargo install refuses a
             # binary its install record does not name (zaru ITEM-1343).

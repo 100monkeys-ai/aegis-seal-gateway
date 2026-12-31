@@ -243,6 +243,77 @@ fn the_steps_run_one_after_another() {
     );
 }
 
+/// `text`, a whole number of `Mi` or `Gi`, in MiB.
+fn mebibytes(text: &str) -> u64 {
+    let (number, unit) = match text.strip_suffix("Gi") {
+        Some(number) => (number, 1024),
+        None => (text.strip_suffix("Mi").expect("Mi or Gi"), 1),
+    };
+    number.parse::<u64>().expect("a whole number") * unit
+}
+
+/// A step takes room for itself and its services together, and the large
+/// server lends 7 CPUs and 16 GiB. At 4 CPUs and 10 GiB a step leaves room for
+/// another tree's beside it. A step or service that names no size counts as
+/// 1 CPU and 2 GiB, so each names its own (zaru ITEM-1939).
+#[test]
+fn a_step_and_its_services_ask_for_at_most_four_cpus_and_ten_gibibytes() {
+    for (name, state) in &states() {
+        if state["kind"].as_str() != Some("ContainerRun") {
+            continue;
+        }
+        let services = state
+            .get("services")
+            .and_then(Value::as_sequence)
+            .cloned()
+            .unwrap_or_default();
+        let (mut cpu, mut memory) = (0, 0);
+        for part in std::iter::once(state).chain(&services) {
+            let resources = part
+                .get("resources")
+                .unwrap_or_else(|| panic!("{name:?} has a part without a size: {part:?}"));
+            cpu += resources["cpu"].as_u64().expect("a number of millicores");
+            memory += mebibytes(resources["memory"].as_str().expect("an amount of memory"));
+        }
+        assert!(
+            cpu <= 4_000 && memory <= 10 * 1024,
+            "{name:?} asks for {cpu} millicores and {memory} MiB"
+        );
+    }
+}
+
+/// The hours a step waits for room count against the run, and a run that names
+/// no limit has six (AEGIS ADR-015, Update of 2026-12-23; zaru ITEM-1939).
+#[test]
+fn a_run_may_wait_for_room_for_hours() {
+    assert_eq!(spec()["spec"]["timeout"].as_str(), Some("12h"));
+}
+
+/// The first lines of every step: the most memory it used, printed at its
+/// end; the tree, or it fails, since an empty one could pass and say nothing;
+/// and the number of files it sees (zaru ITEM-1341).
+#[test]
+fn every_step_begins_by_saying_what_it_saw() {
+    let first = [
+        "set -eu",
+        "trap 'echo \"memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)\"' EXIT",
+        "[ -n \"$(ls -A /workspace)\" ] || { echo \"the tree is not mounted\"; exit 1; }",
+        "echo \"tree-files $(find /workspace ! -type d | wc -l)\"",
+    ]
+    .join("\n");
+    let mut silent = Vec::new();
+    for (name, state) in &states() {
+        if state["kind"].as_str() != Some("ContainerRun") {
+            continue;
+        }
+        let script = state["command"][0].as_str().unwrap_or_default();
+        if !script.starts_with(&first) {
+            silent.push(name.as_str().unwrap().to_string());
+        }
+    }
+    assert!(silent.is_empty(), "{silent:?} do not");
+}
+
 /// The manifest starts at START, and every other state needs states that
 /// exist, so none is unreachable.
 #[test]

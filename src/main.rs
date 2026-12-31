@@ -11,6 +11,8 @@ mod seal_replay_tests;
 #[cfg(test)]
 mod security_context_export_tests;
 #[cfg(test)]
+mod spec_reading_tests;
+#[cfg(test)]
 mod tenant_name_namespace_tests;
 #[cfg(test)]
 mod tenant_scope_tests;

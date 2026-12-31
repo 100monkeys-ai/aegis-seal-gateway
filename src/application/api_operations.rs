@@ -18,7 +18,8 @@ use crate::application::credential_resolver::{
 };
 use crate::application::remote_mcp::sent::SentValues;
 use crate::domain::{
-    ApiSpec, ApiSpecId, ApiSpecRepository, CredentialResolutionPath, OperationSpec, SensitiveString,
+    ApiSpecId, ApiSpecRepository, CredentialResolutionPath, OperationSpec, SensitiveString,
+    SpecForCalls,
 };
 use crate::infrastructure::errors::{GatewayError, RefusalCode};
 use crate::infrastructure::http_client::HttpClient;
@@ -206,10 +207,10 @@ impl ApiOperationService {
         api: ApiSpecId,
         owner: RegistrationOwner,
         tenant: Option<&str>,
-    ) -> Result<ApiSpec, GatewayError> {
+    ) -> Result<SpecForCalls, GatewayError> {
         let spec = self
             .specs
-            .find_by_id(api)
+            .find_for_calls(api)
             .await?
             .filter(|spec| match (owner, spec.tenant_id.as_deref()) {
                 (RegistrationOwner::Platform, stored_for) => stored_for.is_none(),
@@ -232,7 +233,10 @@ impl ApiOperationService {
 /// The provider whose connection a call to `spec` carries, or `None` when it
 /// uses the credential stored for its workspace. Checked at each call too: a
 /// registration may be older than the check it is stored under.
-fn provider_of(spec: &ApiSpec, owner: RegistrationOwner) -> Result<Option<&str>, GatewayError> {
+fn provider_of(
+    spec: &SpecForCalls,
+    owner: RegistrationOwner,
+) -> Result<Option<&str>, GatewayError> {
     match (owner, &spec.credential_path) {
         (RegistrationOwner::Platform, CredentialResolutionPath::UserBound { provider }) => {
             Ok(Some(provider.as_str()))
@@ -311,7 +315,7 @@ fn path_value(name: &str, value: Value, may_hold_slash: bool) -> Result<String, 
 }
 
 fn read_answer(
-    spec: &ApiSpec,
+    spec: &SpecForCalls,
     status: u16,
     body: &[u8],
     sent: &SentValues,
@@ -386,7 +390,7 @@ fn answer_too_large(max: u64) -> GatewayError {
     )
 }
 
-fn not_answered(spec: &ApiSpec, err: GatewayError) -> GatewayError {
+fn not_answered(spec: &SpecForCalls, err: GatewayError) -> GatewayError {
     let why = match err {
         GatewayError::Http(why) => why,
         other => return as_refusal(other),

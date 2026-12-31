@@ -159,7 +159,9 @@ impl ApiSpec {
             tenant_id: None,
         })
     }
+}
 
+impl SpecForCalls {
     /// Why this API cannot be called, when it was stored with an address that
     /// is not https: which API it is and what to change. It does not repeat the
     /// address, whose query may hold a key.
@@ -178,6 +180,18 @@ impl ApiSpec {
 /// Whether `address` is an absolute https URL.
 fn is_https(address: &str) -> bool {
     url::Url::parse(address).is_ok_and(|url| url.scheme() == "https" && url.has_host())
+}
+
+/// A stored spec without its document, which may be many megabytes: what a
+/// call, a check or a deletion needs of it.
+#[derive(Debug, Clone)]
+pub struct SpecForCalls {
+    pub id: ApiSpecId,
+    pub name: String,
+    pub base_url: String,
+    pub operations: HashMap<String, OperationSpec>,
+    pub credential_path: CredentialResolutionPath,
+    pub tenant_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

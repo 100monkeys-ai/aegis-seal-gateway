@@ -98,7 +98,7 @@ impl WorkflowEngine {
 
         let spec = self
             .specs
-            .find_by_id(workflow.api_spec_id)
+            .find_for_calls(workflow.api_spec_id)
             .await?
             .ok_or_else(|| GatewayError::NotFound("api spec not found for workflow".to_string()))?;
         // Before the first call: a workflow may predate this check.
@@ -480,6 +480,7 @@ mod response_size_tests {
                 vec![WorkflowStep {
                     name: "items".to_string(),
                     operation_id: "items".to_string(),
+                    path_parameters: HashMap::new(),
                     body_template: "{}".to_string(),
                     extractors: HashMap::new(),
                     on_error,

@@ -110,7 +110,7 @@ pub async fn ensure_workflow_spec(
 ) -> Result<(), GatewayError> {
     let spec = state
         .specs
-        .find_by_id(api_spec_id)
+        .find_for_calls(api_spec_id)
         .await?
         .filter(|spec| reach(caller, spec.tenant_id.as_deref()) != Reach::None)
         .ok_or_else(|| {

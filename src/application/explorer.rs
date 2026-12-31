@@ -66,7 +66,7 @@ impl ExplorerService {
     ) -> Result<ApiExplorerResponse, GatewayError> {
         let spec = self
             .specs
-            .find_by_id(req.api_spec_id)
+            .find_for_calls(req.api_spec_id)
             .await?
             .filter(|spec| spec.tenant_id.as_deref() == tenant_id)
             .ok_or_else(|| GatewayError::NotFound("api spec not found".to_string()))?;
@@ -216,7 +216,9 @@ mod tests {
     use axum::{Json, Router};
 
     use super::*;
-    use crate::domain::{ApiSpec, ApiSpecSummary, CredentialResolutionPath, OperationSpec};
+    use crate::domain::{
+        ApiSpec, ApiSpecSummary, CredentialResolutionPath, OperationSpec, SpecForCalls,
+    };
     use crate::infrastructure::test_tokens::gateway_config_trusting_test_keys;
 
     struct OneSpec(ApiSpec);
@@ -229,10 +231,24 @@ mod tests {
         async fn insert(&self, _: ApiSpec) -> Result<bool, GatewayError> {
             unreachable!("the explorer only reads")
         }
-        async fn find_by_id(&self, id: ApiSpecId) -> Result<Option<ApiSpec>, GatewayError> {
-            Ok((id == self.0.id).then(|| self.0.clone()))
+        async fn find_by_id(&self, _: ApiSpecId) -> Result<Option<ApiSpec>, GatewayError> {
+            unreachable!("the explorer reads no document")
         }
-        async fn find_by_source_url(&self, _: &str) -> Result<Option<ApiSpec>, GatewayError> {
+        async fn find_for_calls(
+            &self,
+            id: ApiSpecId,
+        ) -> Result<Option<SpecForCalls>, GatewayError> {
+            let spec = &self.0;
+            Ok((id == spec.id).then(|| SpecForCalls {
+                id: spec.id,
+                name: spec.name.clone(),
+                base_url: spec.base_url.clone(),
+                operations: spec.operations.clone(),
+                credential_path: spec.credential_path.clone(),
+                tenant_id: spec.tenant_id.clone(),
+            }))
+        }
+        async fn find_by_source_url(&self, _: &str) -> Result<Option<SpecForCalls>, GatewayError> {
             unreachable!("the explorer finds a spec by its id")
         }
         async fn list_for_tenant(

@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::SecurityContext;
 use crate::domain::{
-    ApiSpec, ApiSpecId, ApiSpecSummary, EphemeralCliTool, EphemeralCliToolSummary, ToolWorkflow,
-    ToolWorkflowSummary, WorkflowId,
+    ApiSpec, ApiSpecId, ApiSpecSummary, EphemeralCliTool, EphemeralCliToolSummary, SpecForCalls,
+    ToolWorkflow, ToolWorkflowSummary, WorkflowId,
 };
 use crate::infrastructure::errors::GatewayError;
 
@@ -37,8 +37,14 @@ pub trait ApiSpecRepository: Send + Sync {
     /// Store `spec` where nothing is stored under its id, in one act; whether
     /// it was stored. What is there already is left as it is.
     async fn insert(&self, spec: ApiSpec) -> Result<bool, GatewayError>;
+    /// The spec with its document, for the view that shows it and for the
+    /// comparison with one the configuration declares. Everything else reads
+    /// [`Self::find_for_calls`].
     async fn find_by_id(&self, id: ApiSpecId) -> Result<Option<ApiSpec>, GatewayError>;
-    async fn find_by_source_url(&self, url: &str) -> Result<Option<ApiSpec>, GatewayError>;
+    /// The spec without its document, which is not read from the database.
+    async fn find_for_calls(&self, id: ApiSpecId) -> Result<Option<SpecForCalls>, GatewayError>;
+    /// As [`Self::find_for_calls`], by the URL it was registered from.
+    async fn find_by_source_url(&self, url: &str) -> Result<Option<SpecForCalls>, GatewayError>;
     /// List specs visible to `tenant_id`: the tenant's own rows, and each
     /// global row (`tenant_id IS NULL`) whose name the tenant does not hold
     /// itself, so the list shows what each name resolves to. Pass `None` to

@@ -16,7 +16,7 @@ use crate::application::api_operations::{
 use crate::application::CredentialResolver;
 use crate::domain::{
     ApiSpec, ApiSpecId, ApiSpecRepository, ApiSpecSummary, CredentialRef, CredentialResolutionPath,
-    OperationSpec, SensitiveString,
+    OperationSpec, SensitiveString, SpecForCalls,
 };
 use crate::infrastructure::errors::{GatewayError, RefusalCode};
 use crate::infrastructure::http_client::HttpClient;
@@ -36,10 +36,21 @@ impl ApiSpecRepository for Stored {
     async fn insert(&self, _: ApiSpec) -> Result<bool, GatewayError> {
         unreachable!("a call only reads")
     }
-    async fn find_by_id(&self, id: ApiSpecId) -> Result<Option<ApiSpec>, GatewayError> {
-        Ok(self.0.iter().find(|spec| spec.id == id).cloned())
+    async fn find_by_id(&self, _: ApiSpecId) -> Result<Option<ApiSpec>, GatewayError> {
+        unreachable!("a call reads no document")
     }
-    async fn find_by_source_url(&self, _: &str) -> Result<Option<ApiSpec>, GatewayError> {
+    async fn find_for_calls(&self, id: ApiSpecId) -> Result<Option<SpecForCalls>, GatewayError> {
+        let found = self.0.iter().find(|spec| spec.id == id);
+        Ok(found.map(|spec| SpecForCalls {
+            id: spec.id,
+            name: spec.name.clone(),
+            base_url: spec.base_url.clone(),
+            operations: spec.operations.clone(),
+            credential_path: spec.credential_path.clone(),
+            tenant_id: spec.tenant_id.clone(),
+        }))
+    }
+    async fn find_by_source_url(&self, _: &str) -> Result<Option<SpecForCalls>, GatewayError> {
         unreachable!("a call finds an API by its id")
     }
     async fn list_for_tenant(&self, _: Option<&str>) -> Result<Vec<ApiSpecSummary>, GatewayError> {

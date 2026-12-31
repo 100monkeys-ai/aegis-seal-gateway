@@ -196,7 +196,7 @@ pub async fn delete_spec(
     let parsed = parse_api_spec_id(&id).map_err(error_response)?;
     let found = state
         .specs
-        .find_by_id(parsed)
+        .find_for_calls(parsed)
         .await
         .map_err(error_response)?;
     let caller = tenant.tenant_id.as_deref();

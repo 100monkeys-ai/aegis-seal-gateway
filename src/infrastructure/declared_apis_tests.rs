@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 
 use crate::domain::{
-    ApiSpec, ApiSpecId, ApiSpecRepository, ApiSpecSummary, SealGatewayConfigManifest,
+    ApiSpec, ApiSpecId, ApiSpecRepository, ApiSpecSummary, SealGatewayConfigManifest, SpecForCalls,
 };
 use crate::infrastructure::declared_apis::{declared_apis, sync_declared_apis};
 use crate::infrastructure::errors::GatewayError;
@@ -126,7 +126,10 @@ impl ApiSpecRepository for StartedTogether {
         self.the_other_stores().await;
         found
     }
-    async fn find_by_source_url(&self, url: &str) -> Result<Option<ApiSpec>, GatewayError> {
+    async fn find_for_calls(&self, id: ApiSpecId) -> Result<Option<SpecForCalls>, GatewayError> {
+        self.store.find_for_calls(id).await
+    }
+    async fn find_by_source_url(&self, url: &str) -> Result<Option<SpecForCalls>, GatewayError> {
         self.store.find_by_source_url(url).await
     }
     async fn list_for_tenant(

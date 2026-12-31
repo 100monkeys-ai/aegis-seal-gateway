@@ -10,7 +10,7 @@ use crate::domain::session_expiry_text;
 use crate::domain::{
     ApiSpec, ApiSpecId, ApiSpecRepository, ApiSpecSummary, EphemeralCliTool,
     EphemeralCliToolRepository, EphemeralCliToolSummary, JtiRepository, SealSessionRecord,
-    SealSessionRepository, SecurityContext, SecurityContextRepository, ToolWorkflow,
+    SealSessionRepository, SecurityContext, SecurityContextRepository, SpecForCalls, ToolWorkflow,
     ToolWorkflowRepository, ToolWorkflowSummary, WorkflowId,
 };
 use crate::infrastructure::errors::GatewayError;
@@ -139,14 +139,24 @@ impl ApiSpecRepository for PostgresStore {
         row.map(api_spec_from_row).transpose()
     }
 
-    async fn find_by_source_url(&self, url: &str) -> Result<Option<ApiSpec>, GatewayError> {
+    async fn find_for_calls(&self, id: ApiSpecId) -> Result<Option<SpecForCalls>, GatewayError> {
         let row = sqlx::query(
-            "SELECT id,name,base_url,source_url,raw_spec,operations,credential_path,created_at,tenant_id FROM api_specs WHERE source_url=$1",
+            "SELECT id,name,base_url,operations,credential_path,tenant_id FROM api_specs WHERE id=$1",
+        )
+        .bind(id.0.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(spec_for_calls_from_row).transpose()
+    }
+
+    async fn find_by_source_url(&self, url: &str) -> Result<Option<SpecForCalls>, GatewayError> {
+        let row = sqlx::query(
+            "SELECT id,name,base_url,operations,credential_path,tenant_id FROM api_specs WHERE source_url=$1",
         )
         .bind(url)
         .fetch_optional(&self.pool)
         .await?;
-        row.map(api_spec_from_row).transpose()
+        row.map(spec_for_calls_from_row).transpose()
     }
 
     async fn list_for_tenant(
@@ -180,6 +190,23 @@ impl ApiSpecRepository for PostgresStore {
             .await?;
         Ok(())
     }
+}
+
+fn spec_for_calls_from_row(row: sqlx::postgres::PgRow) -> Result<SpecForCalls, GatewayError> {
+    let id: String = row.try_get("id")?;
+    let operations: String = row.try_get("operations")?;
+    let credential_path: String = row.try_get("credential_path")?;
+
+    Ok(SpecForCalls {
+        id: ApiSpecId(
+            Uuid::parse_str(&id).map_err(|e| GatewayError::Serialization(e.to_string()))?,
+        ),
+        name: row.try_get("name")?,
+        base_url: row.try_get("base_url")?,
+        operations: serde_json::from_str(&operations)?,
+        credential_path: serde_json::from_str(&credential_path)?,
+        tenant_id: row.try_get("tenant_id")?,
+    })
 }
 
 fn api_spec_from_row(row: sqlx::postgres::PgRow) -> Result<ApiSpec, GatewayError> {

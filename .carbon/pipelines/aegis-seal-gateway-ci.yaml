@@ -133,6 +133,10 @@ spec:
         transitions: []
 
       # ---- ci.yml fmt: Rustfmt --------------------------------------------
+      # Without --all: this package's code alone. --all would format the
+      # linked vendor/aegis-proto too, a pinned cut that nothing here can
+      # mend; aegis-proto-ci checks that tree's layout where it is changed
+      # (tests/carbon_pipelines.rs).
       FMT:
         kind: ContainerRun
         name: Rustfmt
@@ -147,7 +151,7 @@ spec:
             echo "tree-files $(find /workspace ! -type d | wc -l)"
             cp -a /workspace/. /src/
             cd /src
-            cargo fmt --all -- --check
+            cargo fmt -- --check
         env:
           CARGO_TERM_COLOR: always
         volumes:

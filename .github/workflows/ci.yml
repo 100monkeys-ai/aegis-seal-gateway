@@ -60,9 +60,12 @@ jobs:
         with:
           toolchain: "1.98.1"
           components: rustfmt
+      # Without --all: this package's code alone, never the linked
+      # vendor/aegis-proto, whose own checks cover its layout
+      # (tests/carbon_pipelines.rs).
       - name: Check formatting
         working-directory: aegis-seal-gateway
-        run: cargo fmt --all -- --check
+        run: cargo fmt -- --check
 
   test:
     name: Test

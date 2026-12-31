@@ -394,6 +394,40 @@ fn every_github_job_has_its_state_or_a_reason() {
     }
 }
 
+/// `cargo fmt --all` formats the local path dependencies too, and
+/// `vendor/aegis-proto` is one: a linked tree at a pinned cut, which no change
+/// here can mend. A layout fault in that cut stopped this tree's candidate
+/// before anything of it was tested (aegis-architecture ITEM-660). aegis-proto's
+/// own pipeline checks its layout where it is changed. So the pipeline's step
+/// and GitHub's job check this package alone.
+#[test]
+fn the_format_check_reads_this_trees_code_alone() {
+    let fmt = states().get("FMT").expect("FMT is a state")["command"][0]
+        .as_str()
+        .expect("FMT has a command")
+        .to_string();
+    let workflow: Value = serde_norway::from_str(&read(".github/workflows/ci.yml")).unwrap();
+    let job: Vec<String> = workflow["jobs"]["fmt"]["steps"]
+        .as_sequence()
+        .expect("ci.yml's fmt has steps")
+        .iter()
+        .filter_map(|step| step["run"].as_str())
+        .map(str::to_string)
+        .collect();
+    for (place, script) in [("FMT", fmt), ("ci.yml fmt", job.join("\n"))] {
+        let checks: Vec<&str> = script
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("cargo fmt"))
+            .collect();
+        assert_eq!(
+            checks,
+            ["cargo fmt -- --check"],
+            "{place} must check this package's layout alone, never a linked tree's"
+        );
+    }
+}
+
 /// The Debian images' apt reads deb.debian.org over http, on port 80, and the
 /// `apt-debian` preset admits deb.debian.org on 443 alone, as TLS (AEGIS
 /// ADR-169 D5): a state that runs apt-get on such an image points apt at

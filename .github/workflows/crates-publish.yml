@@ -50,6 +50,7 @@ jobs:
         with:
           path: aegis-seal-gateway
           submodules: true
+          persist-credentials: false
 
 
       - name: Install Rust toolchain
@@ -73,8 +74,10 @@ jobs:
       # published (it is always tagged first). On a push to main it was red for a
       # reason unrelated to this repository (run 39996289763). CI builds against
       # vendor/aegis-proto; crates.io is for public releases (Jeshua, 2026-10-23).
+      # It also builds the packaged crate, in this job that is given no
+      # secret: the publish job uploads with --no-verify.
       - name: Verify package includes all required files
-        run: cargo package --no-verify --locked --allow-dirty
+        run: cargo package --locked --allow-dirty
 
       - name: Verify crate builds
         run: cargo build --locked
@@ -99,15 +102,13 @@ jobs:
         with:
           path: aegis-seal-gateway
           submodules: true
+          persist-credentials: false
 
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master @ 2026-09-12; toolchain pinned by rust-toolchain.toml and the input below
         with:
           toolchain: "1.98.1"
-
-      - name: Cache cargo registry & build
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Prepare proto files for packaging
         run: |
@@ -116,15 +117,18 @@ jobs:
             cp vendor/aegis-proto/proto/seal_gateway.proto proto-vendor/aegis/seal_gateway.proto
           fi
 
+      # This job compiles nothing and restores no cache: `verify` has built
+      # the packaged crate, and the registry token is in the environment of
+      # the upload step alone.
+      - name: Publish crate (dry run)
+        if: github.event.inputs.dry_run == 'true'
+        run: cargo publish --locked --allow-dirty --no-verify --dry-run
+
       - name: Publish crate
-        run: |
-          if [ "${{ github.event.inputs.dry_run }}" == "true" ]; then
-            echo "🔍 DRY RUN: Would publish aegis-seal-gateway"
-            cargo publish --locked --allow-dirty --dry-run --token ${{ secrets.CRATES_TOKEN }}
-          else
-            echo "📦 Publishing aegis-seal-gateway to crates.io..."
-            cargo publish --locked --allow-dirty --token ${{ secrets.CRATES_TOKEN }}
-          fi
+        if: github.event.inputs.dry_run != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
+        run: cargo publish --locked --allow-dirty --no-verify
 
   publish-docs:
     name: Publish documentation to docs.rs
@@ -141,6 +145,7 @@ jobs:
         with:
           path: aegis-seal-gateway
           submodules: true
+          persist-credentials: false
 
 
       - name: Install Rust toolchain

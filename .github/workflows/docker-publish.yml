@@ -49,6 +49,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: scripts/ci
+          persist-credentials: false
       - name: Publish only main's newest commit
         id: gate
         env:
@@ -82,6 +83,7 @@ jobs:
           path: aegis-seal-gateway
           ref: ${{ env.SOURCE_SHA }}
           submodules: true
+          persist-credentials: false
 
 
       - name: Install Rust toolchain
@@ -173,6 +175,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: scripts/ci
+          persist-credentials: false
       # The build takes minutes and the group above queues without order, so
       # it is asked again here, inside the group.
       - name: Deploy only main's newest commit

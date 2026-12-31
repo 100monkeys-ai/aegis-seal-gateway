@@ -2,7 +2,7 @@ use utoipa::OpenApi;
 
 use crate::application::ApiExplorerRequest;
 use crate::domain::api_spec::{CredentialRef, CredentialResolutionPath};
-use crate::domain::repositories::SealSessionStatus;
+use crate::domain::repositories::{SealSessionStatus, SessionVolume};
 use crate::domain::seal::SealEnvelope;
 use crate::domain::tool_workflow::{StepErrorPolicy, WorkflowStep};
 use crate::presentation::control_plane::{
@@ -56,6 +56,7 @@ use crate::presentation::control_plane::{
         WorkflowStep,
         StepErrorPolicy,
         SealSessionStatus,
+        SessionVolume,
     )),
     tags(
         (name = "API Specs", description = "Register and manage OpenAPI specifications"),

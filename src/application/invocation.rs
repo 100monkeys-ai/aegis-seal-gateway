@@ -11,7 +11,7 @@ use crate::domain::SealEnvelope;
 use crate::domain::{ActingIdentity, CredentialHeader, SensitiveString};
 use crate::domain::{
     EphemeralCliToolRepository, JtiRepository, SealSessionRepository, SealSessionStatus,
-    SecurityContextRepository, ToolWorkflow, WorkflowId,
+    SecurityContextRepository, SessionVolume, ToolWorkflow, WorkflowId,
 };
 use crate::infrastructure::config::GatewayConfig;
 use crate::infrastructure::errors::{GatewayError, RefusalCode, SealCode};
@@ -158,10 +158,12 @@ impl InvocationService {
             .find_by_execution_id(execution_id)
             .await?
             .ok_or_else(|| {
+                // The orchestrator sends a run's session again until this
+                // gateway has it. Nothing here says whether the run exists.
                 record_attestation("unauthorized");
                 GatewayError::seal(
                     SealCode::SessionNotFound,
-                    "no session for the security token's exec_id",
+                    "no session for the security token's exec_id; it may still be on its way, try again in a few seconds",
                 )
             })?;
 
@@ -194,6 +196,22 @@ impl InvocationService {
                 "security token missing jti",
             )
         })?;
+
+        // Answered before the message is recorded: the same message is what
+        // the caller sends again, and nothing has run.
+        if session.volumes.is_none()
+            && session.session_status == SealSessionStatus::Active
+            && session.expires_at > chrono::Utc::now()
+            && call.arguments.get("fsal_mounts").is_some()
+            && self
+                .cli_tools
+                .find_by_name(Some(call.tenant_id.as_str()), &call.tool_name)
+                .await?
+                .is_some()
+        {
+            record_attestation("unauthorized");
+            return Err(volumes_not_named());
+        }
 
         // One signed message is accepted once (DEC-88 clause 7, A7). The token
         // serves many calls, so its jti alone does not make two messages the
@@ -350,7 +368,11 @@ impl InvocationService {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let fsal_mounts = parse_fsal_mounts(&call.arguments)?;
+            let fsal_mounts = session_mounts(
+                parse_fsal_mounts(&call.arguments)?,
+                session.volumes.as_deref(),
+                &call.tenant_id,
+            )?;
 
             // The SEAL session's tenant_id is the authenticated tenant
             // (it is the verified JWT claim, equal to `call.tenant_id`).
@@ -804,6 +826,49 @@ fn parse_fsal_mounts(args: &Value) -> Result<Vec<CliFsalMount>, GatewayError> {
         ));
     }
     Ok(parsed)
+}
+
+/// The refusal of a call that comes before its session's volumes are named:
+/// the orchestrator sends them again until this gateway has them.
+fn volumes_not_named() -> GatewayError {
+    GatewayError::refused(
+        RefusalCode::ServiceUnavailable,
+        "This run's volumes have not reached the gateway yet. Try again in a few seconds.",
+    )
+}
+
+/// The mounts an agent's own call asks for, held to its session's `volumes`
+/// (zaru ITEM-1795): a volume the session does not hold is refused, and each
+/// one is mounted where and as the session says. A call may only ask for less,
+/// a volume it could write mounted read-only.
+fn session_mounts(
+    asked: Vec<CliFsalMount>,
+    volumes: Option<&[SessionVolume]>,
+    tenant: &str,
+) -> Result<Vec<CliFsalMount>, GatewayError> {
+    let volumes = volumes.ok_or_else(volumes_not_named)?;
+    asked
+        .into_iter()
+        .map(|mount| {
+            let held = volumes
+                .iter()
+                .find(|held| held.volume_id == mount.volume_id)
+                .ok_or_else(|| {
+                    tracing::warn!(
+                        tenant = %tenant,
+                        volume_id = ?mount.volume_id,
+                        "rejecting CLI invocation: the session does not hold the volume"
+                    );
+                    GatewayError::Forbidden
+                })?;
+            Ok(CliFsalMount {
+                volume_id: held.volume_id.clone(),
+                mount_path: held.mount_path.clone(),
+                read_only: held.read_only || mount.read_only,
+                remote_path: format!("/aegis/volumes/{tenant}/{}", held.volume_id),
+            })
+        })
+        .collect()
 }
 
 /// Until when a message is remembered (DEC-88 clause 7, A7): until it is too

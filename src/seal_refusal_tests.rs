@@ -13,7 +13,7 @@ use tower::ServiceExt;
 
 use crate::application::remote_mcp::tests::CapturedLogs;
 use crate::domain::security_context::{Capability, SecurityContext};
-use crate::domain::{EphemeralCliTool, SealSessionRecord, SealSessionStatus};
+use crate::domain::{EphemeralCliTool, SealSessionRecord, SealSessionStatus, SessionVolume};
 use crate::infrastructure::errors::GatewayError;
 use crate::infrastructure::test_tokens::{
     gateway_config_trusting_test_keys, now, sign_rs256, trusted_key, untrusted_key,
@@ -131,6 +131,11 @@ impl Gateway {
             expires_at: Utc::now() + Duration::hours(1),
             allowed_tool_patterns: vec!["*".to_string()],
             tenant_id: Some("tenant-a".to_string()),
+            volumes: Some(vec![SessionVolume {
+                volume_id: "vol-1".to_string(),
+                mount_path: "/workspace".to_string(),
+                read_only: true,
+            }]),
         };
         change(&mut session);
         self.state

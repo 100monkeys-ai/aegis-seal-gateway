@@ -83,6 +83,8 @@ pub trait EphemeralCliToolRepository: Send + Sync {
 
 #[async_trait]
 pub trait SealSessionRepository: Send + Sync {
+    /// Insert or replace the session of `session.execution_id`. One saved with
+    /// no volumes named (`None`) keeps those it has.
     async fn save(&self, session: SealSessionRecord) -> Result<(), GatewayError>;
     async fn find_by_execution_id(
         &self,
@@ -206,6 +208,18 @@ pub struct SealSessionRecord {
     pub allowed_tool_patterns: Vec<String>,
     /// Tenant slug that owns this session. `None` = system/internal session.
     pub tenant_id: Option<String>,
+    /// The volumes its execution holds, the only ones a CLI tool it calls may
+    /// mount. `None` until the orchestrator names them.
+    pub volumes: Option<Vec<SessionVolume>>,
+}
+
+/// A volume an execution holds, as the orchestrator names it when it
+/// registers the session (zaru ITEM-1795).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SessionVolume {
+    pub volume_id: String,
+    pub mount_path: String,
+    pub read_only: bool,
 }
 
 impl SealSessionRecord {

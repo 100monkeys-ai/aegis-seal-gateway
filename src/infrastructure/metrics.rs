@@ -267,6 +267,7 @@ mod session_purge_tests {
                     expires_at: chrono::Utc::now() - *ago,
                     allowed_tool_patterns: vec!["*".to_string()],
                     tenant_id: None,
+                    volumes: None,
                 },
             )
             .await

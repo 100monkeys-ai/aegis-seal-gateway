@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS seal_sessions (
   session_status TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   allowed_tool_patterns TEXT NOT NULL,
-  tenant_id TEXT
+  tenant_id TEXT,
+  volumes TEXT
 );
 
 CREATE INDEX IF NOT EXISTS seal_sessions_expires_at_idx ON seal_sessions (expires_at);

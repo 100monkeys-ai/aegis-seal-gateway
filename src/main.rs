@@ -11,6 +11,8 @@ mod seal_replay_tests;
 #[cfg(test)]
 mod security_context_export_tests;
 #[cfg(test)]
+mod session_volume_tests;
+#[cfg(test)]
 mod spec_reading_tests;
 #[cfg(test)]
 mod tenant_name_namespace_tests;
@@ -98,6 +100,7 @@ async fn main() -> anyhow::Result<()> {
                 expires_at: Utc::now() + Duration::hours(1),
                 allowed_tool_patterns: vec!["*".to_string()],
                 tenant_id: None,
+                volumes: None,
             })
             .await?;
     }
@@ -1721,6 +1724,7 @@ mod session_responses_tests {
                     expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
                     allowed_tool_patterns: vec!["*".to_string()],
                     tenant_id: tenant.map(str::to_string),
+                    volumes: None,
                 })
                 .await
                 .expect("save session");

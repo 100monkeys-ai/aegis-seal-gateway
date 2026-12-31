@@ -54,7 +54,7 @@ impl SqliteStore {
 /// Columns added after a table's first release, for a database an earlier
 /// gateway created: `schema.sql` creates a table only when it is missing, so
 /// it never adds a column to one that exists.
-const ADDED_COLUMNS: [(&str, &str); 4] = [
+const ADDED_COLUMNS: [(&str, &str); 5] = [
     ("cli_tools", "credential TEXT"),
     ("cli_tools", "egress_hosts TEXT NOT NULL DEFAULT '[]'"),
     (
@@ -62,6 +62,7 @@ const ADDED_COLUMNS: [(&str, &str); 4] = [
         "cli_egress TEXT NOT NULL DEFAULT '{\"mode\":\"none\"}'",
     ),
     ("security_contexts", "source TEXT NOT NULL DEFAULT 'api'"),
+    ("seal_sessions", "volumes TEXT"),
 ];
 
 async fn add_missing_columns(pool: &sqlx::SqlitePool) -> Result<(), GatewayError> {
@@ -492,7 +493,7 @@ fn cli_tool_from_row(row: sqlx::sqlite::SqliteRow) -> Result<EphemeralCliTool, G
 impl SealSessionRepository for SqliteStore {
     async fn save(&self, session: SealSessionRecord) -> Result<(), GatewayError> {
         sqlx::query(
-            "INSERT OR REPLACE INTO seal_sessions(execution_id, agent_id, security_context, public_key_b64, security_token, session_status, expires_at, allowed_tool_patterns, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO seal_sessions(execution_id, agent_id, security_context, public_key_b64, security_token, session_status, expires_at, allowed_tool_patterns, tenant_id, volumes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?10, (SELECT volumes FROM seal_sessions WHERE execution_id=?1)))",
         )
         .bind(session.execution_id)
         .bind(session.agent_id)
@@ -503,6 +504,13 @@ impl SealSessionRepository for SqliteStore {
         .bind(session_expiry_text(session.expires_at))
         .bind(serde_json::to_string(&session.allowed_tool_patterns)?)
         .bind(session.tenant_id)
+        .bind(
+            session
+                .volumes
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+        )
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -513,7 +521,7 @@ impl SealSessionRepository for SqliteStore {
         execution_id: &str,
     ) -> Result<Option<SealSessionRecord>, GatewayError> {
         let row = sqlx::query(
-            "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE execution_id=?",
+            "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id,volumes FROM seal_sessions WHERE execution_id=?",
         )
         .bind(execution_id)
         .fetch_optional(&self.pool)
@@ -529,7 +537,7 @@ impl SealSessionRepository for SqliteStore {
         let now = session_expiry_text(Utc::now());
         let rows = if let Some(tid) = tenant_id {
             sqlx::query(
-                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at > ? AND (tenant_id=? OR tenant_id IS NULL)",
+                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id,volumes FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at > ? AND (tenant_id=? OR tenant_id IS NULL)",
             )
             .bind(now)
             .bind(tid)
@@ -537,7 +545,7 @@ impl SealSessionRepository for SqliteStore {
             .await?
         } else {
             sqlx::query(
-                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at > ?",
+                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id,volumes FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at > ?",
             )
             .bind(now)
             .fetch_all(&self.pool)
@@ -602,6 +610,10 @@ fn seal_session_from_sqlite_row(
             &r.try_get::<String, _>("allowed_tool_patterns")?,
         )?,
         tenant_id: r.try_get("tenant_id")?,
+        volumes: r
+            .try_get::<Option<String>, _>("volumes")?
+            .map(|volumes| serde_json::from_str(&volumes))
+            .transpose()?,
     })
 }
 
@@ -863,6 +875,7 @@ mod tests {
                     expires_at,
                     allowed_tool_patterns: vec!["*".to_string()],
                     tenant_id: None,
+                    volumes: None,
                 },
             )
             .await

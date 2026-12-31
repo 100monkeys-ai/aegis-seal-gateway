@@ -70,6 +70,7 @@ impl Fixture {
                 expires_at: Utc::now() + session_lasts,
                 allowed_tool_patterns: vec!["*".to_string()],
                 tenant_id: Some("tenant-a".to_string()),
+                volumes: None,
             })
             .await
             .expect("save session");

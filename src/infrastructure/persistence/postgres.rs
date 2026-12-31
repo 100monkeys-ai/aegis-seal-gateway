@@ -467,8 +467,8 @@ fn cli_tool_from_row(row: sqlx::postgres::PgRow) -> Result<EphemeralCliTool, Gat
 impl SealSessionRepository for PostgresStore {
     async fn save(&self, session: SealSessionRecord) -> Result<(), GatewayError> {
         sqlx::query(
-            r#"INSERT INTO seal_sessions(execution_id, agent_id, security_context, public_key_b64, security_token, session_status, expires_at, allowed_tool_patterns, tenant_id)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            r#"INSERT INTO seal_sessions(execution_id, agent_id, security_context, public_key_b64, security_token, session_status, expires_at, allowed_tool_patterns, tenant_id, volumes)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                ON CONFLICT (execution_id) DO UPDATE SET
                  agent_id = EXCLUDED.agent_id,
                  security_context = EXCLUDED.security_context,
@@ -477,7 +477,8 @@ impl SealSessionRepository for PostgresStore {
                  session_status = EXCLUDED.session_status,
                  expires_at = EXCLUDED.expires_at,
                  allowed_tool_patterns = EXCLUDED.allowed_tool_patterns,
-                 tenant_id = EXCLUDED.tenant_id"#,
+                 tenant_id = EXCLUDED.tenant_id,
+                 volumes = COALESCE(EXCLUDED.volumes, seal_sessions.volumes)"#,
         )
         .bind(session.execution_id)
         .bind(session.agent_id)
@@ -488,6 +489,13 @@ impl SealSessionRepository for PostgresStore {
         .bind(session_expiry_text(session.expires_at))
         .bind(serde_json::to_string(&session.allowed_tool_patterns)?)
         .bind(session.tenant_id)
+        .bind(
+            session
+                .volumes
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+        )
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -498,7 +506,7 @@ impl SealSessionRepository for PostgresStore {
         execution_id: &str,
     ) -> Result<Option<SealSessionRecord>, GatewayError> {
         let row = sqlx::query(
-            "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE execution_id=$1",
+            "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id,volumes FROM seal_sessions WHERE execution_id=$1",
         )
         .bind(execution_id)
         .fetch_optional(&self.pool)
@@ -514,7 +522,7 @@ impl SealSessionRepository for PostgresStore {
         let now = session_expiry_text(Utc::now());
         let rows = if let Some(tid) = tenant_id {
             sqlx::query(
-                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at COLLATE \"C\" > $2 AND (tenant_id=$1 OR tenant_id IS NULL)",
+                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id,volumes FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at COLLATE \"C\" > $2 AND (tenant_id=$1 OR tenant_id IS NULL)",
             )
             .bind(tid)
             .bind(now)
@@ -522,7 +530,7 @@ impl SealSessionRepository for PostgresStore {
             .await?
         } else {
             sqlx::query(
-                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at COLLATE \"C\" > $1",
+                "SELECT execution_id,agent_id,security_context,public_key_b64,security_token,session_status,expires_at,allowed_tool_patterns,tenant_id,volumes FROM seal_sessions WHERE session_status='\"Active\"' AND expires_at COLLATE \"C\" > $1",
             )
             .bind(now)
             .fetch_all(&self.pool)
@@ -589,6 +597,10 @@ fn seal_session_from_pg_row(
             &record.try_get::<String, _>("allowed_tool_patterns")?,
         )?,
         tenant_id: record.try_get("tenant_id")?,
+        volumes: record
+            .try_get::<Option<String>, _>("volumes")?
+            .map(|volumes| serde_json::from_str(&volumes))
+            .transpose()?,
     })
 }
 
@@ -897,6 +909,33 @@ mod tests {
             expires_at,
             allowed_tool_patterns: vec!["*".to_string()],
             tenant_id: None,
+            volumes: None,
+        }
+    }
+
+    /// A session saved with no volumes named keeps those it has; an empty
+    /// list, which says that the execution holds none, replaces them.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_session_keeps_its_volumes_until_others_are_named(pool: sqlx::PgPool) {
+        use crate::domain::SessionVolume;
+        let store = PostgresStore::from_pool(pool);
+        let expires_at = Utc::now() + chrono::Duration::hours(1);
+        let workspace = vec![SessionVolume {
+            volume_id: "vol-1".to_string(),
+            mount_path: "/workspace".to_string(),
+            read_only: true,
+        }];
+        for (named, kept) in [
+            (None, None),
+            (Some(workspace.clone()), Some(workspace.clone())),
+            (None, Some(workspace)),
+            (Some(Vec::new()), Some(Vec::new())),
+        ] {
+            let mut saved = session("run", SealSessionStatus::Active, expires_at);
+            saved.volumes = named.clone();
+            SealSessionRepository::save(&store, saved).await.unwrap();
+            let read = store.find_by_execution_id("run").await.unwrap().unwrap();
+            assert_eq!(read.volumes, kept, "after {named:?} was named");
         }
     }
 

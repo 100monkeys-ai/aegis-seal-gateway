@@ -677,6 +677,8 @@ pub struct UpsertSealSessionRequest {
     pub session_status: Option<crate::domain::SealSessionStatus>,
     pub expires_at: Option<String>,
     pub allowed_tool_patterns: Option<Vec<String>>,
+    /// The volumes the execution holds. Left out, a session keeps those it has.
+    pub volumes: Option<Vec<crate::domain::SessionVolume>>,
 }
 
 #[utoipa::path(
@@ -746,6 +748,7 @@ pub async fn upsert_seal_session(
                 .filter(|patterns| !patterns.is_empty())
                 .unwrap_or_else(|| vec!["*".to_string()]),
             tenant_id: owner,
+            volumes: req.volumes,
         })
         .await
         .map_err(error_response)?;

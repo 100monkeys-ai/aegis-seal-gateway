@@ -99,7 +99,8 @@ pub fn claim<T>(
 }
 
 /// A workflow's spec must be one the caller can read, and hold every
-/// operation the workflow's steps name. A spec the caller cannot read is
+/// operation the workflow's steps name, and each step a value for every
+/// parameter in its operation's path. A spec the caller cannot read is
 /// answered as an absent one.
 pub async fn ensure_workflow_spec(
     state: &AppState,
@@ -118,12 +119,13 @@ pub async fn ensure_workflow_spec(
             )
         })?;
     for step in steps {
-        if !spec.operations.contains_key(&step.operation_id) {
+        let Some(operation) = spec.operations.get(&step.operation_id) else {
             return Err(GatewayError::Validation(format!(
                 "workflow step '{}' references unknown operation_id '{}'",
                 step.name, step.operation_id
             )));
-        }
+        };
+        operation.check_path_parameters(&step.path_parameters)?;
     }
     Ok(())
 }

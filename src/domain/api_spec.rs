@@ -29,6 +29,79 @@ pub struct OperationSpec {
     pub path: String,
 }
 
+impl OperationSpec {
+    /// The names of the parameters in its path: each `{name}`.
+    pub fn path_parameters(&self) -> Vec<&str> {
+        let parts = self.path.split('{').skip(1);
+        parts
+            .filter_map(|part| part.split_once('}').map(|(name, _)| name))
+            .collect()
+    }
+
+    /// Refuse `given` unless it names every parameter in the path and nothing
+    /// else.
+    pub fn check_path_parameters(
+        &self,
+        given: &HashMap<String, String>,
+    ) -> Result<(), GatewayError> {
+        let names = self.path_parameters();
+        if let Some(missing) = names.iter().find(|name| !given.contains_key(**name)) {
+            return Err(self.lacks(missing));
+        }
+        if let Some(unknown) = given.keys().find(|name| !names.contains(&name.as_str())) {
+            return Err(GatewayError::Validation(format!(
+                "operation '{}' has no path parameter '{unknown}'",
+                self.operation_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// This operation at the path `values` name. A value is one part of the
+    /// path: whatever a URL reads as its own syntax is encoded, and one that
+    /// is empty or makes a `.` or `..` segment is refused.
+    pub fn filled(&self, values: &HashMap<String, String>) -> Result<Self, GatewayError> {
+        let mut path = self.path.clone();
+        for name in self.path_parameters() {
+            let value = values
+                .get(name)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| self.lacks(name))?;
+            path = path.replace(&format!("{{{name}}}"), &encoded(value));
+        }
+        if path.split('/').any(|segment| matches!(segment, "." | "..")) {
+            return Err(GatewayError::Validation(format!(
+                "operation '{}': a path parameter may not be '.' or '..'",
+                self.operation_id
+            )));
+        }
+        Ok(Self {
+            path,
+            ..self.clone()
+        })
+    }
+
+    fn lacks(&self, name: &str) -> GatewayError {
+        GatewayError::Validation(format!(
+            "operation '{}' needs a value for its path parameter '{name}'",
+            self.operation_id
+        ))
+    }
+}
+
+/// `value` with every byte but a URL's unreserved ones percent-encoded.
+fn encoded(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiSpec {
     pub id: ApiSpecId,
@@ -143,6 +216,15 @@ pub enum CredentialResolutionPath {
 }
 
 impl CredentialResolutionPath {
+    /// Whether a call by it acts with a person's own credential, or may. A
+    /// workspace's own API never does: whoever stored it chose its address.
+    pub fn is_a_persons(&self) -> bool {
+        match self {
+            Self::UserBound { .. } | Self::HumanDelegated { .. } | Self::Auto { .. } => true,
+            Self::SystemJit { .. } | Self::StaticRef(_) => false,
+        }
+    }
+
     /// The places in OpenBao it names stay where they are read from (zaru
     /// ITEM-1526): each is one or more '/'-separated names, with no `.` or
     /// `..` segment and nothing a URL reads as its own syntax. Checked where

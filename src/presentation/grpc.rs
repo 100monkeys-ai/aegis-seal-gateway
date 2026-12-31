@@ -2,6 +2,7 @@ use serde_json::Value;
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
 
+use crate::application::api_operations::{ApiOperationCall, HandedConnection, RegistrationOwner};
 use crate::application::ApiExplorerRequest;
 use crate::domain::{CliToolCredential, StepErrorPolicy, ToolWorkflow, WorkflowStep};
 use crate::infrastructure::auth::{verify_operator, IdentityKind, OperatorIdentity};
@@ -99,6 +100,26 @@ fn bearer_credential(
         ));
     }
     Ok(crate::domain::SensitiveString::new(credential.value))
+}
+
+/// A person's connection for a stored API, with the provider it is for.
+#[allow(clippy::result_large_err)]
+fn handed_connection(credential: proto::ProviderCredential) -> Result<HandedConnection, Status> {
+    Ok(HandedConnection {
+        provider: credential.provider,
+        token: bearer_credential(credential.credential.unwrap_or_default())?,
+    })
+}
+
+/// Not said, or said in a way this gateway does not know, the registration is
+/// a workspace's, which reaches less.
+fn registration_owner(owner: proto::RegistrationOwner) -> RegistrationOwner {
+    match owner {
+        proto::RegistrationOwner::Platform => RegistrationOwner::Platform,
+        proto::RegistrationOwner::Workspace | proto::RegistrationOwner::Unspecified => {
+            RegistrationOwner::Workspace
+        }
+    }
 }
 
 fn handed_headers(headers: Vec<proto::Header>) -> Vec<crate::domain::CredentialHeader> {
@@ -522,6 +543,82 @@ impl proto::gateway_invocation_service_server::GatewayInvocationService for Gate
         }))
     }
 
+    async fn call_api_operation(
+        &self,
+        request: Request<proto::CallApiOperationRequest>,
+    ) -> Result<Response<proto::CallApiOperationResponse>, Status> {
+        let (verified_tenant, identity_kind) =
+            self.require_operator_metadata(request.metadata()).await?;
+        refuse_credential_on_plaintext(&request, request.get_ref().credential.is_some())?;
+        let req = request.into_inner();
+        let caller = acting_caller(&req.tenant_id, verified_tenant, identity_kind)?;
+        let api = parse_uuid_wrapped(&req.api_spec_id).map_err(invalid)?;
+        self.record_invocation(
+            "CallApiOperation",
+            &req.execution_id,
+            &format!("{}.{}", api.0, req.operation_id),
+            &req.tenant_id,
+            req.acting.clone(),
+        )
+        .await;
+        let owner = registration_owner(req.registration_owner());
+        let parameters: Value = serde_json::from_str(&req.parameters_json)
+            .map_err(|e| Status::invalid_argument(format!("invalid parameters_json: {e}")))?;
+        let answer = self
+            .state
+            .api_operations
+            .call(ApiOperationCall {
+                execution_id: req.execution_id,
+                tenant: caller.tenant,
+                api,
+                operation_id: req.operation_id,
+                parameters,
+                owner,
+                read_only: req.read_only,
+                connection: req.credential.map(handed_connection).transpose()?,
+                slash_parameters: req.slash_parameters,
+            })
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::CallApiOperationResponse {
+            status: answer.status.into(),
+            body_json: answer.body.map(|body| body.to_string()),
+            message: answer.message,
+        }))
+    }
+
+    async fn describe_api(
+        &self,
+        request: Request<proto::DescribeApiRequest>,
+    ) -> Result<Response<proto::DescribeApiResponse>, Status> {
+        let (verified_tenant, identity_kind) =
+            self.require_operator_metadata(request.metadata()).await?;
+        let req = request.into_inner();
+        let caller = acting_caller(&req.tenant_id, verified_tenant, identity_kind)?;
+        let api = self
+            .state
+            .api_operations
+            .describe(
+                parse_uuid_wrapped(&req.api_spec_id).map_err(invalid)?,
+                registration_owner(req.registration_owner()),
+                caller.tenant.as_deref(),
+            )
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(proto::DescribeApiResponse {
+            operations: api
+                .operations
+                .into_iter()
+                .map(|operation| proto::ApiOperation {
+                    operation_id: operation.id,
+                    method: operation.method,
+                    path_parameters: operation.path_parameters,
+                })
+                .collect(),
+            provider: api.provider.unwrap_or_default(),
+        }))
+    }
+
     async fn invoke_tool(
         &self,
         request: Request<proto::InvokeToolRequest>,
@@ -738,6 +835,9 @@ fn parse_step(
     Ok(WorkflowStep {
         name: step.name,
         operation_id: step.operation_id,
+        // The message has no field for them, so a step that needs any is
+        // refused here and registers over HTTP.
+        path_parameters: Default::default(),
         body_template: step.body_template,
         extractors: step.extractors,
         on_error,
@@ -920,6 +1020,7 @@ mod tests {
             seal_body_limit_bytes: crate::domain::config_manifest::DEFAULT_SEAL_BODY_LIMIT_BYTES,
             mcp_servers: Vec::new(),
             security_contexts: Vec::new(),
+            apis: Vec::new(),
         }
     }
 

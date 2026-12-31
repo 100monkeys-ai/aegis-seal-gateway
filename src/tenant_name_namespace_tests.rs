@@ -132,7 +132,7 @@ fn spec_body(name: &str, host: &str) -> Value {
         "base_url": format!("https://{host}.example.test"),
         "source_url": format!("https://{host}.example.test/openapi.json"),
         "inline_json": {"paths": {"/x": {"get": {"operationId": "getX"}}}},
-        "credential_path": {"HumanDelegated": {"target_service": host}},
+        "credential_path": {"StaticRef": {"key": host}},
     })
 }
 

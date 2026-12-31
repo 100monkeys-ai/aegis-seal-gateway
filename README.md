@@ -50,6 +50,25 @@ one such server answers a failure as that refusal, rather than an empty list.
 The gateway sends protocol version `2025-11-25` and accepts an answer of
 `2025-11-25`, `2025-06-18`, or `2025-03-26`.
 
+## A provider registration mapped to a REST API
+
+`CallApiOperation` calls one operation of an API stored with `POST /v1/specs`,
+for a provider registration of the orchestrator, and `DescribeApi` names its
+operations so that a registration can be checked when it is stored.
+
+- A registration of the platform reaches only an API stored for everybody,
+  whose credential path must be `UserBound`: the call carries its person's
+  connection, which is sent only to an API of the same provider. A workspace's
+  registration reaches only an API stored for that workspace, with the
+  credential stored for it. A call that does not say which it is counts as a
+  workspace's.
+- An API stored for a workspace may not have the credential path `UserBound`,
+  `HumanDelegated` or `Auto`.
+- A call that says it only reads is refused unless the API lists the operation
+  as GET or HEAD.
+- The answer holds the API's status as it came, and no redirect is followed. An
+  answer of more than 8 MiB is refused.
+
 ## Configuration
 
 The gateway uses a Kubernetes-style YAML manifest:

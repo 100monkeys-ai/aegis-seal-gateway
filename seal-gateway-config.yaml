@@ -54,3 +54,15 @@ spec:
   #   - name: "example-notes"
   #     url: "https://mcp.example.com/api/mcp"
   #     description: "An example remote MCP server"
+
+  # REST APIs stored for everybody, which a provider registration of the
+  # platform names by id. Each call carries its person's own connection for
+  # the named provider; no credential is configured here. The OpenAPI text is
+  # a file beside this one and holds only the operations in use. An id stands
+  # for one text: declare a change under a new id and a new name.
+  # apis:
+  #   - id: "00000000-0000-4000-8000-000000000001"
+  #     name: "example-hosting-1"
+  #     base_url: "https://api.example.com"
+  #     credential_path: { UserBound: { provider: "example-hosting" } }
+  #     openapi: "apis/example-hosting-1.yaml"

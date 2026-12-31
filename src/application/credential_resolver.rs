@@ -2,6 +2,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 use crate::domain::cli_tool::is_path_segment;
+use crate::application::remote_mcp::validate_credential_header;
 use crate::domain::{CredentialRef, CredentialResolutionPath, SensitiveString};
 use crate::infrastructure::config::GatewayConfig;
 use crate::infrastructure::errors::{GatewayError, RefusalCode};
@@ -266,6 +267,13 @@ impl CredentialResolver {
                     "OpenBao KV response missing token/value field".to_string(),
                 )
             })?;
+        // An API that wants its credential in a header of its own, or without
+        // `Bearer`, has that header's name stored beside it.
+        if let Some(header) = fields.get("header") {
+            let value = SensitiveString::new(token);
+            validate_credential_header(header, &value)?;
+            return Ok(vec![(header.clone(), value)]);
+        }
 
         Ok(vec![(
             "Authorization".to_string(),
@@ -567,7 +575,7 @@ impl CredentialResolver {
 /// the acting agent or workflow where it reads the secret, and hands it over
 /// on the call (AEGIS ADR-132 G2, G3 as settled by correction C1). A path that
 /// asks for one here has none to use.
-fn credential_binding_required(provider: &str) -> GatewayError {
+pub(crate) fn credential_binding_required(provider: &str) -> GatewayError {
     GatewayError::refused(
         RefusalCode::CredentialBindingRequired,
         format!("This tool needs your own '{provider}' credential, granted to this agent."),
@@ -712,6 +720,72 @@ mod tests {
             "{:?}",
             result.err()
         );
+    }
+
+    /// An API that takes its credential in a header of its own, or without
+    /// the word `Bearer`: the header's name is stored beside the value.
+    #[tokio::test]
+    async fn a_static_ref_goes_out_in_the_header_stored_beside_it() {
+        let router = Router::new().route(
+            "/v1/secret/data/team/api",
+            get(|| async {
+                Json(serde_json::json!({
+                    "data": {"data": {"header": "X-Api-Token", "value": "static-token"}}
+                }))
+            }),
+        );
+        let resolver = resolver_with(None, Some(serve(router).await));
+        let path = CredentialResolutionPath::StaticRef(CredentialRef {
+            key: "team/api".to_string(),
+        });
+        let headers = resolver
+            .resolve(&path, None, CredentialScope::default())
+            .await
+            .expect("resolved");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "X-Api-Token");
+        assert_eq!(headers[0].1.expose(), "static-token");
+    }
+
+    /// A header that says where a request goes or ends is not a credential's.
+    #[tokio::test]
+    async fn a_static_ref_names_no_header_of_the_request_itself() {
+        for name in [
+            "Host",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "Upgrade",
+            "X-Token: a",
+            "",
+        ] {
+            let router = Router::new().route(
+                "/v1/secret/data/team/api",
+                get(move || async move {
+                    Json(serde_json::json!({
+                        "data": {"data": {"header": name, "value": "static-token"}}
+                    }))
+                }),
+            );
+            let resolver = resolver_with(None, Some(serve(router).await));
+            let path = CredentialResolutionPath::StaticRef(CredentialRef {
+                key: "team/api".to_string(),
+            });
+            let refused = resolver
+                .resolve(&path, None, CredentialScope::default())
+                .await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(GatewayError::Refused {
+                        code: RefusalCode::InvalidArguments,
+                        ..
+                    })
+                ),
+                "{name:?}: {:?}",
+                refused.err()
+            );
+        }
     }
 
     #[tokio::test]

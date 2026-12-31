@@ -52,6 +52,8 @@ impl HttpClient {
     fn build(public_only: bool) -> Result<Self, GatewayError> {
         let mut builder = reqwest::Client::builder()
             .no_proxy()
+            // Some APIs refuse a request that does not say who sends it.
+            .user_agent("aegis-seal-gateway")
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(15));
         if public_only {
@@ -115,14 +117,15 @@ impl HttpClient {
     }
 
     /// The body of `resp`, as it arrives. One of more than `max` bytes is
-    /// refused: before it is read when its length says so, else at the chunk
-    /// that passes `max`, which is not kept.
+    /// refused with `too_large`: before it is read when its length says so,
+    /// else at the chunk that passes `max`, which is not kept.
     async fn read_body(
         mut resp: reqwest::Response,
         max: Option<u64>,
+        too_large: fn(u64) -> GatewayError,
     ) -> Result<Vec<u8>, GatewayError> {
         let check = |bytes: u64| match max {
-            Some(max) if bytes > max => Err(GatewayError::response_too_large(max)),
+            Some(max) if bytes > max => Err(too_large(max)),
             _ => Ok(()),
         };
         check(resp.content_length().unwrap_or(0))?;
@@ -154,9 +157,56 @@ impl HttpClient {
         body: Option<Value>,
         max_response: Option<u64>,
     ) -> Result<(u16, Value), GatewayError> {
+        let resp = self.send(method, url, headers, body).await?;
+        Self::refuse_redirect(resp.status())?;
+        let status = resp.status().as_u16();
+        let bytes =
+            Self::read_body(resp, max_response, GatewayError::response_too_large).await?;
+        if bytes.is_empty() {
+            Ok((status, serde_json::json!({})))
+        } else {
+            let value: Value = serde_json::from_slice(&bytes)?;
+            Ok((status, value))
+        }
+    }
+
+    /// Call an API operation and give its answer as it came: any status, a
+    /// redirect's too, which is not followed, and the body unread. One of
+    /// more than `max` bytes is refused with `too_large`.
+    pub async fn answer(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, SensitiveString)],
+        body: Option<Value>,
+        max: Option<u64>,
+        too_large: fn(u64) -> GatewayError,
+    ) -> Result<(u16, Vec<u8>), GatewayError> {
+        let resp = self.send(method, url, headers, body).await?;
+        let status = resp.status().as_u16();
+        Ok((status, Self::read_body(resp, max, too_large).await?))
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, SensitiveString)],
+        body: Option<Value>,
+    ) -> Result<reqwest::Response, GatewayError> {
         let parsed_method = Method::from_bytes(method.as_bytes())
             .map_err(|e| GatewayError::Validation(format!("invalid method: {e}")))?;
-        let url = self.checked_url(url)?;
+        let mut url = self.checked_url(url)?;
+        let body = match body {
+            Some(asked) if matches!(parsed_method, Method::GET | Method::HEAD) => {
+                name_in_address(&mut url, &asked)?;
+                None
+            }
+            Some(asked) if parsed_method == Method::DELETE && asked == serde_json::json!({}) => {
+                None
+            }
+            body => body,
+        };
 
         let mut req = self.client.request(parsed_method, url);
         for (k, v) in headers {
@@ -166,17 +216,54 @@ impl HttpClient {
             req = req.json(&payload);
         }
 
-        let resp = req.send().await?;
-        Self::refuse_redirect(resp.status())?;
-        let status = resp.status().as_u16();
-        let bytes = Self::read_body(resp, max_response).await?;
-        if bytes.is_empty() {
-            Ok((status, serde_json::json!({})))
-        } else {
-            let value: Value = serde_json::from_slice(&bytes)?;
-            Ok((status, value))
+        Ok(req.send().await?)
+    }
+}
+
+/// Name what a GET or HEAD asks for in `url`'s query, a list as its name
+/// once for each value: such a call carries no body.
+fn name_in_address(url: &mut url::Url, asked: &Value) -> Result<(), GatewayError> {
+    let asked = match asked {
+        Value::Object(asked) => asked,
+        Value::Null => return Ok(()),
+        _ => {
+            return Err(GatewayError::Validation(
+                "what a GET asks for must be an object of names and values".to_string(),
+            ));
+        }
+    };
+    if let Some((name, _)) = url
+        .query_pairs()
+        .find(|(name, _)| asked.contains_key(name.as_ref()))
+    {
+        return Err(GatewayError::Validation(format!(
+            "'{name}' already stands in the operation's address"
+        )));
+    }
+    let mut named = Vec::new();
+    for (name, value) in asked {
+        let values = match value {
+            Value::Array(values) => values.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        for value in values {
+            match value {
+                Value::Null => {}
+                Value::String(text) => named.push((name, text.clone())),
+                Value::Number(_) | Value::Bool(_) => named.push((name, value.to_string())),
+                Value::Array(_) | Value::Object(_) => {
+                    return Err(GatewayError::Validation(format!(
+                        "'{name}' goes into the address, so it must be text, a number, true or \
+                         false, or a list of these"
+                    )));
+                }
+            }
         }
     }
+    if !named.is_empty() {
+        url.query_pairs_mut().extend_pairs(named);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -295,6 +382,67 @@ mod tests {
             0,
             "the loopback server was dialled"
         );
+    }
+
+    /// What a call asks for goes where its method carries it: a GET names it
+    /// in the address and has no body, and a POST has it as its body.
+    #[tokio::test]
+    async fn a_get_names_what_it_asks_for_in_the_address() {
+        use axum::http::{Method, Uri};
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let api = axum::Router::new().fallback(move |method: Method, uri: Uri, body: String| {
+            let recorded = recorded.clone();
+            async move {
+                recorded
+                    .lock()
+                    .expect("calls")
+                    .push(format!("{method} {uri} {body}"));
+                axum::Json(serde_json::json!({}))
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/v1/items", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, api).await;
+        });
+        let client = HttpClient::loopback_for_tests().expect("client");
+
+        let asked = serde_json::json!({"name": "a b&c", "none": null, "page": 2, "tag": ["x", "y"]});
+        for (method, asked) in [
+            ("GET", asked),
+            ("GET", serde_json::json!({})),
+            ("DELETE", serde_json::json!({})),
+            ("POST", serde_json::json!({"page": 2})),
+        ] {
+            client
+                .execute(method, &url, &[], Some(asked), None)
+                .await
+                .expect("answered");
+        }
+        assert_eq!(
+            *seen.lock().expect("calls"),
+            [
+                "GET /v1/items?name=a+b%26c&page=2&tag=x&tag=y ",
+                "GET /v1/items ",
+                "DELETE /v1/items ",
+                "POST /v1/items {\"page\":2}",
+            ]
+        );
+
+        // What cannot be named there is refused: left out, the call would
+        // read more than was asked.
+        let filtered = format!("{url}?page=1");
+        for (url, asked) in [
+            (&url, serde_json::json!({"filter": {"a": 1}})),
+            (&url, serde_json::json!(["page"])),
+            (&url, serde_json::json!("page=2")),
+            (&filtered, serde_json::json!({"page": 2})),
+        ] {
+            let refused = client.execute("GET", url, &[], Some(asked), None).await;
+            assert!(matches!(refused, Err(GatewayError::Validation(_))));
+        }
+        assert_eq!(seen.lock().expect("calls").len(), 4, "the API was called");
     }
 
     /// An API is called, and a description fetched, over https only (seal

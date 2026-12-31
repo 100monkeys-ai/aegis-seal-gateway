@@ -41,7 +41,7 @@ const SECRET_WORD_ENDINGS: [&str; 13] = [
 
 /// The values one call sent. It lives as long as that call, and has no
 /// `Debug`, so that it cannot be printed.
-pub(super) struct SentValues {
+pub(crate) struct SentValues {
     /// Every form of every [`distinctive`] value named as a credential.
     in_results: Texts,
     /// The same for the headers of any other name, and each of these values
@@ -72,7 +72,24 @@ impl SentValues {
                 .filter(|(name, _)| names_a_secret(name))
                 .map(|(_, value)| value.into_owned()),
         );
+        Self::from_values(named, others)
+    }
 
+    /// The same for a REST API's call, whose headers are all its credential's.
+    pub(crate) fn of_headers(headers: &[(String, SensitiveString)]) -> Self {
+        let named = headers
+            .iter()
+            .flat_map(|(name, value)| {
+                values_in(&CredentialHeader {
+                    name: name.clone(),
+                    value: value.clone(),
+                })
+            })
+            .collect();
+        Self::from_values(named, Vec::new())
+    }
+
+    fn from_values(named: Vec<String>, others: Vec<String>) -> Self {
         let in_results = distinctive_forms(&named);
         let mut in_errors = in_results.clone();
         in_errors.extend(distinctive_forms(&others));
@@ -86,13 +103,13 @@ impl SentValues {
 
     /// Replace the values in every string of a server's result, its object
     /// keys included. Everything else is left as it is.
-    pub(super) fn mask_result(&self, result: &mut Value) {
+    pub(crate) fn mask_result(&self, result: &mut Value) {
         self.in_results.mask_json(result);
     }
 
     /// Replace the values in a server's error text. Here a short value is
     /// replaced too: the text is a sentence for a person, not data.
-    pub(super) fn mask_error(&self, text: &str) -> String {
+    pub(crate) fn mask_error(&self, text: &str) -> String {
         self.in_errors
             .masked(text)
             .unwrap_or_else(|| text.to_string())

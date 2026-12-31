@@ -34,6 +34,9 @@ pub trait ToolWorkflowRepository: Send + Sync {
 #[async_trait]
 pub trait ApiSpecRepository: Send + Sync {
     async fn save(&self, spec: ApiSpec) -> Result<(), GatewayError>;
+    /// Store `spec` where nothing is stored under its id, in one act; whether
+    /// it was stored. What is there already is left as it is.
+    async fn insert(&self, spec: ApiSpec) -> Result<bool, GatewayError>;
     async fn find_by_id(&self, id: ApiSpecId) -> Result<Option<ApiSpec>, GatewayError>;
     async fn find_by_source_url(&self, url: &str) -> Result<Option<ApiSpec>, GatewayError>;
     /// List specs visible to `tenant_id`: the tenant's own rows, and each

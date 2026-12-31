@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,8 @@ pub struct ApiExplorerRequest {
     #[schema(value_type = String, format = "uuid")]
     pub api_spec_id: ApiSpecId,
     pub operation_id: String,
+    /// The call's body; a member named by the operation's path goes there
+    /// instead.
     pub parameters: serde_json::Value,
     pub fields: Vec<String>,
     pub include_hateoas_hints: bool,
@@ -51,14 +54,13 @@ impl ExplorerService {
     }
 
     /// Explore a spec for a caller acting in `tenant_id` (ITEM-89). The spec
-    /// is one the caller reads, as `presentation::tenant_scope::reach`
-    /// decides: its tenant's own or a global one; with no tenant, a global
-    /// one only. Another tenant's spec is answered as absent, so an id
-    /// reveals nothing across tenants. The credential resolves in the same
-    /// tenant, a static one in the spec's own.
+    /// is its tenant's own; with no tenant, a global one, whose credential is
+    /// the platform's. Any other is answered as absent, so an id reveals
+    /// nothing across tenants. The credential resolves in the same tenant, a
+    /// static one in the spec's own.
     pub async fn explore(
         &self,
-        req: ApiExplorerRequest,
+        mut req: ApiExplorerRequest,
         zaru_user_token: Option<&str>,
         tenant_id: Option<&str>,
     ) -> Result<ApiExplorerResponse, GatewayError> {
@@ -66,7 +68,7 @@ impl ExplorerService {
             .specs
             .find_by_id(req.api_spec_id)
             .await?
-            .filter(|spec| spec.tenant_id.is_none() || spec.tenant_id.as_deref() == tenant_id)
+            .filter(|spec| spec.tenant_id.as_deref() == tenant_id)
             .ok_or_else(|| GatewayError::NotFound("api spec not found".to_string()))?;
         // Before the credential is read: there is nowhere it may be sent.
         if let Some(why) = spec.address_refusal() {
@@ -76,6 +78,18 @@ impl ExplorerService {
             .operations
             .get(&req.operation_id)
             .ok_or_else(|| GatewayError::NotFound("operation not found".to_string()))?;
+        let mut path_values = HashMap::new();
+        if let Some(parameters) = req.parameters.as_object_mut() {
+            for name in operation.path_parameters() {
+                let value = match parameters.remove(name) {
+                    Some(Value::String(value)) => value,
+                    Some(value @ (Value::Number(_) | Value::Bool(_))) => value.to_string(),
+                    _ => continue,
+                };
+                path_values.insert(name.to_string(), value);
+            }
+        }
+        let operation = operation.filled(&path_values)?;
 
         let url = format!("{}{}", spec.base_url.trim_end_matches('/'), operation.path);
         let resolution_path_label = match &spec.credential_path {
@@ -212,6 +226,9 @@ mod tests {
         async fn save(&self, _: ApiSpec) -> Result<(), GatewayError> {
             unreachable!("the explorer only reads")
         }
+        async fn insert(&self, _: ApiSpec) -> Result<bool, GatewayError> {
+            unreachable!("the explorer only reads")
+        }
         async fn find_by_id(&self, id: ApiSpecId) -> Result<Option<ApiSpec>, GatewayError> {
             Ok((id == self.0.id).then(|| self.0.clone()))
         }
@@ -236,6 +253,56 @@ mod tests {
         async fn append_event(&self, _: &str, _: &Value) -> Result<(), GatewayError> {
             Ok(())
         }
+    }
+
+    /// An API stored for everybody carries the platform's credential, so a
+    /// tenant's caller reaches only an API stored for its own tenant.
+    #[tokio::test]
+    async fn a_tenants_caller_does_not_reach_an_api_stored_for_everybody() {
+        let spec = ApiSpec::new(
+            "platform".to_string(),
+            "https://api.example.test".to_string(),
+            None,
+            json!({}),
+            HashMap::from([(
+                "getOrder".to_string(),
+                OperationSpec {
+                    operation_id: "getOrder".to_string(),
+                    method: "GET".to_string(),
+                    path: "/v1/order".to_string(),
+                },
+            )]),
+            CredentialResolutionPath::HumanDelegated {
+                target_service: "orders".to_string(),
+            },
+        )
+        .expect("a valid spec");
+        let api_spec_id = spec.id;
+        let explorer = ExplorerService::new(
+            Arc::new(OneSpec(spec)),
+            HttpClient::loopback_for_tests().expect("client"),
+            CredentialResolver::new(gateway_config_trusting_test_keys("sqlite::memory:")),
+            Arc::new(NoEvents),
+        );
+        let answer = explorer
+            .explore(
+                ApiExplorerRequest {
+                    execution_id: "exec-1".to_string(),
+                    api_spec_id,
+                    operation_id: "getOrder".to_string(),
+                    parameters: json!({}),
+                    fields: Vec::new(),
+                    include_hateoas_hints: false,
+                },
+                None,
+                Some("tenant-a"),
+            )
+            .await;
+        assert!(
+            matches!(answer, Err(GatewayError::NotFound(_))),
+            "{:?}",
+            answer.err()
+        );
     }
 
     /// DEC-53 clause 4: the API answers three fields and the caller selects

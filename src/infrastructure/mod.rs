@@ -2,6 +2,9 @@ pub mod auth;
 pub mod config;
 pub mod container_cli;
 pub mod credential_seal;
+pub mod declared_apis;
+#[cfg(test)]
+mod declared_apis_tests;
 pub mod egress_proxy;
 pub mod errors;
 pub mod http_client;

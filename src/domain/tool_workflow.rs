@@ -75,6 +75,9 @@ impl ToolWorkflow {
 pub struct WorkflowStep {
     pub name: String,
     pub operation_id: String,
+    /// A Handlebars template for each parameter in the operation's path.
+    #[serde(default)]
+    pub path_parameters: HashMap<String, String>,
     pub body_template: String,
     pub extractors: HashMap<String, String>,
     pub on_error: StepErrorPolicy,
@@ -122,6 +125,7 @@ mod tests {
             vec![WorkflowStep {
                 name: "s1".to_string(),
                 operation_id: "op".to_string(),
+                path_parameters: std::collections::HashMap::new(),
                 body_template: "{}".to_string(),
                 extractors: std::collections::HashMap::new(),
                 on_error: StepErrorPolicy::AbortWorkflow,

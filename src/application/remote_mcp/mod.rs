@@ -35,7 +35,7 @@ use serde_json::{json, Value};
 
 use crate::domain::{CredentialHeader, RemoteMcpServer, SensitiveString};
 use crate::infrastructure::errors::{GatewayError, RefusalCode};
-mod sent;
+pub(crate) mod sent;
 pub mod transport;
 
 use self::sent::SentValues;
@@ -849,47 +849,49 @@ fn admit_own_server(name: &str, raw_url: &str) -> Result<RemoteMcpServer, Gatewa
 }
 
 fn validate_credential_headers(headers: &[CredentialHeader]) -> Result<(), GatewayError> {
-    for header in headers {
-        let name_ok = !header.name.is_empty()
-            && header
-                .name
-                .bytes()
-                .all(|byte| byte.is_ascii_graphic() && byte != b':');
-        let value_ok = header
-            .value
-            .expose()
+    headers
+        .iter()
+        .try_for_each(|header| validate_credential_header(&header.name, &header.value))
+}
+
+/// Refuse a credential's header that is no HTTP header, or that is the
+/// request's own: where it goes, where it ends, what it carries.
+pub(crate) fn validate_credential_header(
+    name: &str,
+    value: &SensitiveString,
+) -> Result<(), GatewayError> {
+    let name_ok = !name.is_empty()
+        && name
             .bytes()
-            .all(|byte| byte != b'\r' && byte != b'\n' && byte != 0);
-        let reserved = matches!(
-            header.name.to_ascii_lowercase().as_str(),
-            "host"
-                | "content-length"
-                | "transfer-encoding"
-                | "connection"
-                | "accept"
-                | "content-type"
-                | "mcp-session-id"
-                | "mcp-protocol-version"
-                | "upgrade"
-        );
-        if name_ok && value_ok && !reserved {
-            continue;
-        }
-        let logged_name = if name_ok {
-            header.name.as_str()
-        } else {
-            "rejected"
-        };
-        tracing::error!(
-            header = %logged_name,
-            "a credential header on a handed MCP call was refused before any dial"
-        );
-        return Err(GatewayError::refused(
-            RefusalCode::InvalidArguments,
-            "A credential header on this call is not a valid HTTP header.",
-        ));
+            .all(|byte| byte.is_ascii_graphic() && byte != b':');
+    let value_ok = value
+        .expose()
+        .bytes()
+        .all(|byte| byte != b'\r' && byte != b'\n' && byte != 0);
+    let reserved = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "accept"
+            | "content-type"
+            | "mcp-session-id"
+            | "mcp-protocol-version"
+            | "upgrade"
+    );
+    if name_ok && value_ok && !reserved {
+        return Ok(());
     }
-    Ok(())
+    let logged_name = if name_ok { name } else { "rejected" };
+    tracing::error!(
+        header = %logged_name,
+        "a credential header was refused before any dial"
+    );
+    Err(GatewayError::refused(
+        RefusalCode::InvalidArguments,
+        "A credential header on this call is not a valid HTTP header.",
+    ))
 }
 
 /// The most headers a person's own server is sent for its credential. Known

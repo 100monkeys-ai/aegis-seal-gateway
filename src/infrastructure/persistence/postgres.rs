@@ -108,6 +108,27 @@ impl ApiSpecRepository for PostgresStore {
         Ok(())
     }
 
+    async fn insert(&self, spec: ApiSpec) -> Result<bool, GatewayError> {
+        let stored = sqlx::query(
+            r#"INSERT INTO api_specs
+            (id, name, base_url, source_url, raw_spec, operations, credential_path, created_at, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (id) DO NOTHING"#,
+        )
+        .bind(spec.id.0.to_string())
+        .bind(spec.name)
+        .bind(spec.base_url)
+        .bind(spec.source_url)
+        .bind(spec.raw_spec.to_string())
+        .bind(serde_json::to_string(&spec.operations)?)
+        .bind(serde_json::to_string(&spec.credential_path)?)
+        .bind(spec.created_at.to_rfc3339())
+        .bind(spec.tenant_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(stored.rows_affected() == 1)
+    }
+
     async fn find_by_id(&self, id: ApiSpecId) -> Result<Option<ApiSpec>, GatewayError> {
         let row = sqlx::query(
             "SELECT id,name,base_url,source_url,raw_spec,operations,credential_path,created_at,tenant_id FROM api_specs WHERE id=$1",

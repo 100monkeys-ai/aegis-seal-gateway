@@ -51,6 +51,8 @@ pub struct GatewayConfig {
     pub mcp_servers: Vec<crate::domain::RemoteMcpServer>,
     /// The global security contexts `spec.security_contexts` declares.
     pub security_contexts: Vec<crate::domain::SecurityContext>,
+    /// The REST APIs `spec.apis` declares.
+    pub apis: Vec<crate::domain::ApiSpec>,
 }
 
 impl GatewayConfig {
@@ -91,6 +93,8 @@ impl GatewayConfig {
                 &manifest.spec.security_contexts,
             )
             .map_err(|e| anyhow::anyhow!("security_contexts: {e}"))?;
+        let apis = crate::infrastructure::declared_apis::declared_apis(&manifest.spec.apis)
+            .map_err(|e| anyhow::anyhow!("apis: {e}"))?;
 
         let jwks_validator =
             std::sync::Arc::new(crate::infrastructure::jwks_validator::JwksValidator::new(
@@ -182,6 +186,7 @@ impl GatewayConfig {
             grpc_tls: manifest.spec.network.grpc_tls,
             mcp_servers,
             security_contexts,
+            apis,
         })
     }
 

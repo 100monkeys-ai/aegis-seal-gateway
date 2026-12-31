@@ -43,6 +43,26 @@ pub struct SealGatewayConfigSpec {
     /// and the management API cannot create or change one of their names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub security_contexts: Vec<GatewaySecurityContextConfig>,
+    /// REST APIs stored for everybody, which a provider registration of the
+    /// platform names by id (AEGIS ADR-157, Update of 2026-12-30, R9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apis: Vec<GatewayApiConfig>,
+}
+
+/// One REST API declared in the gateway's configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayApiConfig {
+    /// It stands for one text: what changes gets a new id and a new name.
+    pub id: uuid::Uuid,
+    pub name: String,
+    /// Its https address.
+    pub base_url: String,
+    /// As `POST /v1/specs` takes it: `{ UserBound: { provider: NAME } }`.
+    pub credential_path: serde_json::Value,
+    /// The file with its OpenAPI text, JSON or YAML, which holds only the
+    /// operations in use. A relative path starts at the configuration's folder.
+    pub openapi: String,
 }
 
 /// One security context declared in the gateway's configuration.
@@ -295,9 +315,15 @@ impl Default for GatewayUiConfig {
 
 impl SealGatewayConfigManifest {
     pub fn from_yaml_file(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let path = path.as_ref();
         let content = std::fs::read_to_string(path)?;
         let mut config: Self = serde_norway::from_str(&content)?;
         config.resolve_env_refs();
+        let folder = path.parent().unwrap_or(Path::new(""));
+        for api in &mut config.spec.apis {
+            // An absolute path stays as it is.
+            api.openapi = folder.join(&api.openapi).to_string_lossy().into_owned();
+        }
         Ok(config)
     }
 

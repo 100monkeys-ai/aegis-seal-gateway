@@ -170,7 +170,7 @@ fn spec_body(name: &str) -> Value {
         "base_url": format!("https://{name}.example.test"),
         "source_url": format!("https://{name}.example.test/openapi.json"),
         "inline_json": {"paths": {"/x": {"get": {"operationId": "getX"}}}},
-        "credential_path": {"HumanDelegated": {"target_service": name}},
+        "credential_path": {"StaticRef": {"key": name}},
     })
 }
 
@@ -319,6 +319,35 @@ async fn an_owners_workflow_update_keeps_it_the_owners() {
             .contains(&"wf-a-renamed".to_string()),
         "tenant-a's update made its workflow global: tenant-b lists it"
     );
+}
+
+/// A workflow names a value for every parameter in its operations' paths, and
+/// for nothing else, or it does not register (aegis-architecture ITEM-360).
+#[tokio::test]
+async fn a_workflow_without_its_path_values_does_not_register() {
+    let gw = Gateway::new().await;
+    let mut body = spec_body("runs");
+    body["inline_json"] = json!({"paths": {"/runs/{run_id}": {"get": {"operationId": "getX"}}}});
+    let spec = gw.ok(Method::POST, "/v1/specs", A, Some(body)).await;
+    let spec = spec["id"].as_str().expect("spec id");
+
+    for (name, values) in [
+        ("none", json!({})),
+        ("another", json!({"runId": "{{input.run}}"})),
+        ("one-more", json!({"run_id": "{{input.run}}", "page": "2"})),
+    ] {
+        let mut workflow = workflow_body(name, spec);
+        workflow["steps"][0]["path_parameters"] = values;
+        let (status, answer) = gw
+            .call(Method::POST, "/v1/workflows", A, Some(workflow))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {answer}");
+    }
+
+    let mut workflow = workflow_body("filled", spec);
+    workflow["steps"][0]["path_parameters"] = json!({"run_id": "{{input.run}}"});
+    gw.ok(Method::POST, "/v1/workflows", A, Some(workflow))
+        .await;
 }
 
 #[tokio::test]
@@ -720,8 +749,8 @@ fn explore_request(
 /// only in the tenant its caller acts for. Another tenant's spec is answered
 /// as absent, never called with that tenant's credentials; a consumer naming
 /// another tenant is refused as `InvokeCli` refuses it. The spec's owner
-/// passes the scope (and stops at its human-delegated credential, which this
-/// call does not carry).
+/// passes the scope (and stops at its stored credential, which this gateway
+/// has no OpenBao to read from).
 #[tokio::test]
 async fn grpc_explore_api_reaches_only_the_callers_tenants_spec() {
     use crate::presentation::grpc::proto::gateway_invocation_service_server::GatewayInvocationService;
@@ -779,7 +808,7 @@ async fn grpc_explore_api_reaches_only_the_callers_tenants_spec() {
         let status = grpc
             .explore_api(explore_request(&spec_a, tenant_id, authorization))
             .await
-            .expect_err("no user token for the human-delegated credential");
+            .expect_err("no OpenBao for the stored credential");
         assert_ne!(
             status.code(),
             tonic::Code::NotFound,
@@ -889,6 +918,90 @@ async fn a_tenants_static_credential_is_read_under_its_own_prefix() {
             .await;
         assert_eq!(*paths.lock().expect("paths"), [read], "{owner:?} {key}");
     }
+}
+
+/// A workspace's own API never acts with a person's credential (AEGIS
+/// ADR-157, Update of 2026-12-30, R4), so one stored that way is refused. One
+/// stored for everybody is reached with its caller's.
+#[tokio::test]
+async fn a_tenants_api_does_not_register_with_a_persons_credential() {
+    let gw = Gateway::new().await;
+    for path in [
+        json!({"UserBound": {"provider": "forge"}}),
+        json!({"HumanDelegated": {"target_service": "forge"}}),
+        json!({"Auto": {
+            "system_jit_openbao_engine_path": "aws",
+            "system_jit_role": "r",
+            "target_service": "forge",
+        }}),
+    ] {
+        let mut spec = spec_body("personal");
+        spec["credential_path"] = path.clone();
+        let (status, value) = gw.call(Method::POST, "/v1/specs", A, Some(spec)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {value}");
+    }
+    let listed = gw.ok(Method::GET, "/v1/specs", A, None).await;
+    assert!(names(&listed).is_empty(), "{listed}");
+
+    let mut spec = spec_body("shared");
+    spec["credential_path"] = json!({"UserBound": {"provider": "forge"}});
+    gw.ok(Method::POST, "/v1/specs", SYSTEM, Some(spec)).await;
+}
+
+/// Not said whose registration a call serves, it is a workspace's; and a
+/// person's connection rides no plaintext channel.
+#[tokio::test]
+async fn a_grpc_api_call_is_a_workspaces_unless_it_says_otherwise() {
+    use crate::presentation::grpc::proto::gateway_invocation_service_server::GatewayInvocationService;
+    let gw = Gateway::new().await;
+    let mut spec = spec_body("shared");
+    spec["credential_path"] = json!({"UserBound": {"provider": "forge"}});
+    let registered = gw.ok(Method::POST, "/v1/specs", SYSTEM, Some(spec)).await;
+    let request = |owner: proto::RegistrationOwner| proto::CallApiOperationRequest {
+        execution_id: "exec-item-522".to_string(),
+        tenant_id: "tenant-a".to_string(),
+        api_spec_id: registered["id"].as_str().expect("spec id").to_string(),
+        operation_id: "getX".to_string(),
+        parameters_json: "{}".to_string(),
+        registration_owner: owner as i32,
+        ..Default::default()
+    };
+    let code_of = |status: &tonic::Status| {
+        let code = status
+            .metadata()
+            .get(crate::infrastructure::errors::REFUSAL_CODE_METADATA);
+        code.expect("a code").to_str().expect("text").to_string()
+    };
+    for (owner, code) in [
+        (proto::RegistrationOwner::Unspecified, "NOT_FOUND"),
+        (proto::RegistrationOwner::Workspace, "NOT_FOUND"),
+        (
+            proto::RegistrationOwner::Platform,
+            "CREDENTIAL_BINDING_REQUIRED",
+        ),
+    ] {
+        let status = gw
+            .grpc()
+            .call_api_operation(grpc_request(request(owner), SYSTEM))
+            .await
+            .expect_err("no connection is handed");
+        assert_eq!(code_of(&status), code, "{owner:?}");
+    }
+
+    let mut handed = request(proto::RegistrationOwner::Platform);
+    handed.credential = Some(proto::ProviderCredential {
+        provider: "forge".to_string(),
+        credential: Some(proto::ResolvedCredential {
+            kind: proto::CredentialKind::BearerToken as i32,
+            value: "made-for-this-test".to_string(),
+        }),
+    });
+    let status = gw
+        .grpc()
+        .call_api_operation(grpc_request(handed, SYSTEM))
+        .await
+        .expect_err("this call did not arrive over TLS");
+    assert_eq!(code_of(&status), "CREDENTIAL_CHANNEL_NOT_CONFIDENTIAL");
 }
 
 /// Credential paths that leave the place they are read from, or carry what a

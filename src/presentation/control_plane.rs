@@ -47,6 +47,13 @@ pub async fn register_spec(
     Json(req): Json<RegisterSpecRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_registrar(&tenant)?;
+    if tenant.tenant_id.is_some() && req.credential_path.is_a_persons() {
+        return Err(error_response(GatewayError::Validation(
+            "a workspace's own API never acts with a person's credential: its credential_path must \
+             be StaticRef or SystemJit"
+                .to_string(),
+        )));
+    }
     if let Some(source_url) = req.source_url.as_ref() {
         let existing = state
             .specs

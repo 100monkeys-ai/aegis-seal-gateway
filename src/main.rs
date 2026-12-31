@@ -266,6 +266,15 @@ async fn build_state_dialling(
         &config.security_contexts,
     )
     .await?;
+    let refused = infrastructure::declared_apis::sync_declared_apis(
+        specs.as_ref(),
+        event_store.as_ref(),
+        &config.apis,
+    )
+    .await;
+    for why in refused {
+        tracing::error!("{why}");
+    }
 
     // Made per process and never stored: a value sealed to an earlier
     // process's key is refused CREDENTIAL_KEY_STALE, and the sealer fetches
@@ -294,6 +303,11 @@ async fn build_state_dialling(
         .orchestrator_url
         .as_deref()
         .map(|url| NativeToolEngine::new(http_client.clone(), url.to_string()));
+    let api_operations = application::api_operations::ApiOperationService::new(
+        specs.clone(),
+        http_client.clone(),
+        credential_resolver.clone(),
+    );
     let explorer = ExplorerService::new(
         specs.clone(),
         http_client,
@@ -327,6 +341,7 @@ async fn build_state_dialling(
         audit_store: event_store,
         invocation_service: invocation,
         explorer_service: explorer,
+        api_operations,
         credential_key,
     };
     Ok((state, jti_repo))
@@ -790,6 +805,27 @@ mod operator_plane_tests {
                         server: "not-a-server".to_string(),
                         tool: "not-a-tool".to_string(),
                         arguments_json: "{}".to_string(),
+                        ..Default::default()
+                    },
+                    caller,
+                ))
+                .await
+                .map(|_| ()),
+            "CallApiOperation" => service
+                .call_api_operation(request(
+                    proto::CallApiOperationRequest {
+                        api_spec_id: id,
+                        parameters_json: "{}".to_string(),
+                        ..Default::default()
+                    },
+                    caller,
+                ))
+                .await
+                .map(|_| ()),
+            "DescribeApi" => service
+                .describe_api(request(
+                    proto::DescribeApiRequest {
+                        api_spec_id: id,
                         ..Default::default()
                     },
                     caller,

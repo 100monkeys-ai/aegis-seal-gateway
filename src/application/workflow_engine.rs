@@ -101,6 +101,12 @@ impl WorkflowEngine {
             .find_by_id(workflow.api_spec_id)
             .await?
             .ok_or_else(|| GatewayError::NotFound("api spec not found for workflow".to_string()))?;
+        // Before the first call: a workflow may predate this check.
+        for step in &workflow.steps {
+            if let Some(op) = spec.operations.get(&step.operation_id) {
+                op.check_path_parameters(&step.path_parameters)?;
+            }
+        }
         // Before the credential is read, and whatever a step's `on_error` says.
         if let Some(why) = spec.address_refusal() {
             return Err(GatewayError::refused(RefusalCode::ServiceUnavailable, why));
@@ -166,6 +172,9 @@ impl WorkflowEngine {
         state.insert("input".to_string(), input);
 
         let handlebars = Handlebars::new();
+        // A path's values are encoded for a URL, not escaped for HTML.
+        let mut path_templates = Handlebars::new();
+        path_templates.register_escape_fn(handlebars::no_escape);
         let mut last_response = json!({});
 
         for step in &workflow.steps {
@@ -179,6 +188,12 @@ impl WorkflowEngine {
             let step_start = Instant::now();
 
             let body_context = json!({ "state": state, "input": state.get("input").cloned().unwrap_or(json!({})) });
+            let mut path_values = HashMap::new();
+            for (name, template) in &step.path_parameters {
+                let value = path_templates.render_template(template, &body_context)?;
+                path_values.insert(name.clone(), value);
+            }
+            let op = op.filled(&path_values)?;
             let rendered_body = handlebars.render_template(&step.body_template, &body_context)?;
             let body_value: Value = serde_json::from_str(&rendered_body).map_err(|e| {
                 GatewayError::Validation(format!(

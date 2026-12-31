@@ -34,6 +34,7 @@ fn unreadable_envelope(rejection: &JsonRejection) -> (StatusCode, Json<Value>) {
         (status = 401, description = "The signature, the token or the session is refused (1001 to 1006)"),
         (status = 403, description = "The policy refuses the call (2000 to 2006), or its security context is not registered (3001)"),
         (status = 413, description = "The body is over the configured limit (1000)"),
+        (status = 500, description = "A fault of the gateway: a sentence, and the request_id its log names the fault by"),
     ),
 )]
 pub async fn invoke_seal(

@@ -144,6 +144,15 @@ impl InvocationService {
                 )
             })?;
 
+        // The token is verified only below, with the session's key.
+        if execution_id.len() > 256 || execution_id.chars().any(char::is_control) {
+            record_attestation("malformed");
+            return Err(GatewayError::seal(
+                SealCode::TokenVerificationFailed,
+                "the security token's exec_id is not an identifier",
+            ));
+        }
+
         let session = self
             .seal_sessions
             .find_by_execution_id(execution_id)

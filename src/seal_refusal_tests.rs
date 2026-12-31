@@ -11,12 +11,15 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+use crate::application::remote_mcp::tests::CapturedLogs;
 use crate::domain::security_context::{Capability, SecurityContext};
 use crate::domain::{EphemeralCliTool, SealSessionRecord, SealSessionStatus};
+use crate::infrastructure::errors::GatewayError;
 use crate::infrastructure::test_tokens::{
     gateway_config_trusting_test_keys, now, sign_rs256, trusted_key, untrusted_key,
     ACCEPTED_AUDIENCE, TRUSTED_ISSUER,
 };
+use crate::presentation::control_plane::error_response;
 use crate::presentation::state::AppState;
 use crate::{build_http_router, build_state};
 
@@ -167,9 +170,19 @@ impl Gateway {
 
     /// The status of `body`'s answer, and the answer's text.
     async fn post(&self, content_type: &str, body: impl Into<Body>) -> (StatusCode, String) {
+        self.post_to("/v1/seal/invoke", content_type, body).await
+    }
+
+    /// The status and the text of the answer of `path` to `body`.
+    async fn post_to(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: impl Into<Body>,
+    ) -> (StatusCode, String) {
         let request = Request::builder()
             .method("POST")
-            .uri("/v1/seal/invoke")
+            .uri(path)
             .header("content-type", content_type)
             .body(body.into())
             .expect("request");
@@ -311,6 +324,105 @@ async fn each_is_refused(gateway: &Gateway, cases: Vec<(&str, Value, u16, u32)>)
     for (case, envelope, status, code) in cases {
         let answer = gateway.send(&envelope).await;
         wrongs.extend(wrong(case, &answer, status, code));
+    }
+    assert!(wrongs.is_empty(), "\n{}", wrongs.join("\n"));
+}
+
+/// The two paths an agent's envelope is served on.
+const AGENT_PATHS: [&str; 2] = ["/v1/invoke", "/v1/seal/invoke"];
+
+/// A fault of the gateway is answered with a fixed sentence and a request id.
+/// The log holds the fault's own words under that id.
+#[test]
+fn a_fault_is_answered_with_a_request_id_and_its_words_are_in_the_log() {
+    const WORDS: &str = "words-of-the-fault";
+    let logs = CapturedLogs::default();
+    let _guard = tracing::subscriber::set_default(logs.subscriber());
+    // With a second dispatcher registered, every one is asked whether a line is
+    // logged, not only that of the thread that reaches the line first.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    for fault in [
+        GatewayError::Database(WORDS.to_string()),
+        GatewayError::Http(WORDS.to_string()),
+        GatewayError::Serialization(WORDS.to_string()),
+        GatewayError::Internal(WORDS.to_string()),
+    ] {
+        let kind = format!("{fault:?}");
+        let (status, answer) = error_response(fault);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{kind}");
+        assert!(!answer.0.to_string().contains(WORDS), "{kind}: {}", answer.0);
+        assert!(answer.0["error"].is_string(), "{kind}: {}", answer.0);
+        let id = answer.0["request_id"].as_str().expect("a request id");
+        assert!(
+            logs.text()
+                .lines()
+                .any(|line| line.contains("ERROR") && line.contains(id) && line.contains(WORDS)),
+            "{kind}: the log does not name the fault under its request id"
+        );
+    }
+}
+
+/// What a caller can act on keeps its own sentence: a tool stopped at its time
+/// limit, and a refusal.
+#[test]
+fn a_timeout_and_a_refusal_say_what_happened() {
+    let refusal = GatewayError::refused(
+        crate::infrastructure::errors::RefusalCode::NotFound,
+        "security context 'x' not found",
+    );
+    for (err, words) in [
+        (GatewayError::CliTimeout, "time limit"),
+        (refusal, "security context 'x' not found"),
+    ] {
+        let (_, answer) = error_response(err);
+        let said = answer.0["error"].as_str().unwrap_or_default();
+        assert!(said.contains(words), "{said}");
+    }
+}
+
+/// The same on the agent paths, for a fault of the store itself.
+#[tokio::test]
+async fn a_fault_of_the_store_on_an_agent_path_is_answered_with_a_request_id() {
+    let gateway = Gateway::new().await;
+    let envelope = gateway.call(UNMATCHED_TOOL, json!({})).to_string();
+    let url = format!("sqlite://{}", gateway.dir.join("gateway.db").display());
+    let store = sqlx::SqlitePool::connect(&url).await.expect("open db");
+    sqlx::query("DROP TABLE seal_sessions")
+        .execute(&store)
+        .await
+        .expect("drop the sessions");
+    store.close().await;
+    for path in AGENT_PATHS {
+        let (status, text) = gateway
+            .post_to(path, "application/json", envelope.clone())
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}: {text}");
+        assert!(!text.contains("seal_sessions"), "{path}: {text}");
+        let body: Value = serde_json::from_str(&text).expect("JSON");
+        assert!(body["request_id"].is_string(), "{path}: {text}");
+    }
+}
+
+/// An `exec_id` that is no identifier is refused as the token's fault, before
+/// a session is looked up by it.
+#[tokio::test]
+async fn an_exec_id_that_is_no_identifier_is_refused_before_the_lookup() {
+    let gateway = Gateway::new().await;
+    let mut wrongs = Vec::new();
+    for (case, exec_id) in [
+        ("a NUL character", "exec-1\u{0}".to_string()),
+        ("a line break", "exec-1\n".to_string()),
+        ("257 characters", "e".repeat(257)),
+    ] {
+        let envelope = gateway
+            .envelope(&token(claims(&exec_id)), tool_call("fs.read", json!({})))
+            .to_string();
+        for path in AGENT_PATHS {
+            let answer = gateway
+                .post_to(path, "application/json", envelope.clone())
+                .await;
+            wrongs.extend(wrong(&format!("{path}, {case}"), &answer, 401, 1004));
+        }
     }
     assert!(wrongs.is_empty(), "\n{}", wrongs.join("\n"));
 }

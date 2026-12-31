@@ -1047,6 +1047,26 @@ fn seal_refusal(code: SealCode, message: String) -> (StatusCode, Json<Value>) {
     (code.http_status(), Json(json!(body)))
 }
 
+/// The answer to a fault, which is nobody's refusal: a fixed sentence and a
+/// request id. The fault's own words go to the log under that id. The answer
+/// has this one shape on the agent paths too: the SEAL code registry
+/// (ADR-088 §A5) has no code for a gateway's own fault.
+fn fault_response(fault: &GatewayError) -> (StatusCode, Json<Value>) {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    tracing::error!(%request_id, error = %fault, "a request ended in a fault of the gateway");
+    let sentence = match fault {
+        GatewayError::CliTimeout => "the tool ran longer than its time limit and was stopped",
+        GatewayError::Http(_) => {
+            "a server this request needs could not be reached, or did not answer as expected"
+        }
+        _ => "the gateway could not answer this request",
+    };
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error": sentence, "request_id": request_id})),
+    )
+}
+
 pub fn error_response(err: GatewayError) -> (StatusCode, Json<Value>) {
     match err {
         GatewayError::Validation(msg) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))),
@@ -1069,9 +1089,11 @@ pub fn error_response(err: GatewayError) -> (StatusCode, Json<Value>) {
         GatewayError::ResponseTooLarge { .. } => {
             seal_refusal(SealCode::NoMatchingCapability, err.to_string())
         }
-        other => (
+        // A refusal's message is written for its caller.
+        GatewayError::Refused { .. } => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": other.to_string()})),
+            Json(json!({"error": err.to_string()})),
         ),
+        fault => fault_response(&fault),
     }
 }

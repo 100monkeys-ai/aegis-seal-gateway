@@ -142,6 +142,9 @@ pub enum GatewayError {
     Serialization(String),
     #[error("internal error: {0}")]
     Internal(String),
+    /// A CLI tool ran longer than its own time limit, and was stopped.
+    #[error("cli invocation timeout")]
+    CliTimeout,
     /// A refusal the orchestrator relays to its caller in AEGIS ADR-035's
     /// shape: `code` is the R5 code, `message` the caller-facing text (R3),
     /// which never holds a credential.

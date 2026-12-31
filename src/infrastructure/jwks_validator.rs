@@ -71,12 +71,19 @@ impl JwtClaims {
     }
 }
 
+/// How often a token naming a `kid` the cache does not hold may have the JWKS
+/// fetched again (ADR-167 D2 item 8's practice; aegis-architecture ITEM-292).
+const FORCED_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
 #[derive(Debug)]
 pub struct JwksValidator {
     jwks_uri: String,
     ttl: Duration,
     cache: RwLock<Option<CachedJwks>>,
     http_client: Client,
+    /// When an unknown `kid` last forced a refresh.
+    last_forced_refresh: std::sync::Mutex<Option<Instant>>,
+    forced_refresh_interval: Duration,
 }
 
 impl JwksValidator {
@@ -86,6 +93,8 @@ impl JwksValidator {
             ttl: Duration::from_secs(ttl_secs),
             cache: RwLock::new(None),
             http_client: Client::new(),
+            last_forced_refresh: std::sync::Mutex::new(None),
+            forced_refresh_interval: FORCED_REFRESH_INTERVAL,
         }
     }
 
@@ -104,6 +113,8 @@ impl JwksValidator {
                 ttl,
             })),
             http_client: Client::new(),
+            last_forced_refresh: std::sync::Mutex::new(None),
+            forced_refresh_interval: FORCED_REFRESH_INTERVAL,
         }
     }
 
@@ -148,6 +159,24 @@ impl JwksValidator {
         Ok(keys)
     }
 
+    /// The JWKS fetched again for a `kid` the cache does not hold; `None` when
+    /// an unknown `kid` already forced a refresh within the interval.
+    async fn refresh_for_unknown_kid(&self, kid: &str) -> Result<Option<Vec<JwkKey>>, StatusCode> {
+        {
+            let mut last = self
+                .last_forced_refresh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|at| at.elapsed() < self.forced_refresh_interval) {
+                debug!(kid = %kid, "unknown kid; a forced JWKS refresh ran within the interval");
+                return Ok(None);
+            }
+            *last = Some(Instant::now());
+        }
+        warn!(kid = %kid, "Key not found in cache, force-refreshing JWKS");
+        self.force_refresh().await.map(Some)
+    }
+
     async fn force_refresh(&self) -> Result<Vec<JwkKey>, StatusCode> {
         let jwks = self.fetch_jwks().await?;
         let keys = jwks.keys.clone();
@@ -160,17 +189,17 @@ impl JwksValidator {
         Ok(keys)
     }
 
-    /// The RSA key published under `kid`, refetching the JWKS once when
-    /// the cached document does not hold it; `None` when it is not
-    /// published.
+    /// The RSA key published under `kid`, refetching the JWKS when the cached
+    /// document does not hold it, at most once per interval; `None` when it is
+    /// not published. An empty `kid` names no key and fetches nothing.
     pub async fn rsa_key(&self, kid: &str) -> Result<Option<DecodingKey>, StatusCode> {
+        if kid.is_empty() {
+            return Ok(None);
+        }
         let find = |keys: Vec<JwkKey>| keys.into_iter().find(|k| k.kid == kid && k.kty == "RSA");
         let key = match find(self.get_keys().await?) {
             Some(key) => Some(key),
-            None => {
-                warn!(kid = %kid, "Key not found in cache, force-refreshing JWKS");
-                find(self.force_refresh().await?)
-            }
+            None => self.refresh_for_unknown_kid(kid).await?.and_then(find),
         };
         key.map(|key| {
             DecodingKey::from_rsa_components(&key.n, &key.e).map_err(|e| {
@@ -192,7 +221,14 @@ impl JwksValidator {
             StatusCode::UNAUTHORIZED
         })?;
 
-        let kid = header.kid.unwrap_or_default();
+        // A token that names no key is refused at once, never fetched for.
+        let kid = match header.kid {
+            Some(kid) if !kid.is_empty() => kid,
+            _ => {
+                warn!("JWT names no kid");
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+        };
         let keys = self.get_keys().await?;
 
         let key = keys
@@ -200,12 +236,12 @@ impl JwksValidator {
             .find(|k| k.kid == kid && k.kty == "RSA")
             .cloned();
 
-        let key = if key.is_none() {
-            warn!(kid = %kid, "Key not found in cache, force-refreshing JWKS");
-            let fresh = self.force_refresh().await?;
-            fresh.into_iter().find(|k| k.kid == kid && k.kty == "RSA")
-        } else {
-            key
+        let key = match key {
+            Some(key) => Some(key),
+            None => self
+                .refresh_for_unknown_kid(&kid)
+                .await?
+                .and_then(|fresh| fresh.into_iter().find(|k| k.kid == kid && k.kty == "RSA")),
         };
 
         let key = key.ok_or_else(|| {
@@ -234,6 +270,86 @@ impl JwksValidator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use base64::Engine as _;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A JWKS endpoint on 127.0.0.1 that answers every GET with an empty key
+    /// set and counts the requests.
+    fn jwks_endpoint() -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let counted = fetches.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.read(&mut [0u8; 4096]);
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"keys\":[]}",
+                );
+            }
+        });
+        (url, fetches)
+    }
+
+    /// A token whose header names `kid`, or none; its claims and signature
+    /// are never reached.
+    fn token_with_kid(kid: Option<&str>) -> String {
+        let mut header = serde_json::json!({ "alg": "RS256", "typ": "JWT" });
+        if let Some(kid) = kid {
+            header["kid"] = kid.into();
+        }
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(header.to_string());
+        format!("{header}.e30.c2ln")
+    }
+
+    /// ADR-167 D2 item 8's practice: a `kid` the cache does not hold has the
+    /// keys fetched again at most once in 30 seconds.
+    #[tokio::test]
+    async fn unknown_kids_force_at_most_one_refresh_per_interval() {
+        let (url, fetches) = jwks_endpoint();
+        let validator = JwksValidator::new(url, 300);
+        for n in 0..20 {
+            let token = token_with_kid(Some(&format!("unknown-{n}")));
+            let refused = validator.validate(&token, "iss", "aud").await;
+            assert_eq!(refused.err(), Some(StatusCode::UNAUTHORIZED));
+        }
+        let fetched = fetches.load(Ordering::SeqCst);
+        assert_eq!(fetched, 2, "the first fetch and one forced refresh");
+    }
+
+    #[tokio::test]
+    async fn a_token_with_no_kid_is_refused_without_a_fetch() {
+        let (url, fetches) = jwks_endpoint();
+        let validator = JwksValidator::new(url, 300);
+        for kid in [None, Some("")] {
+            let refused = validator
+                .validate(&token_with_kid(kid), "iss", "aud")
+                .await;
+            assert_eq!(refused.err(), Some(StatusCode::UNAUTHORIZED));
+        }
+        assert!(validator.rsa_key("").await.unwrap().is_none());
+        assert_eq!(fetches.load(Ordering::SeqCst), 0);
+    }
+
+    /// A key the issuer rolls to is found once the interval has passed.
+    #[tokio::test]
+    async fn an_unknown_kid_forces_a_refresh_again_after_the_interval() {
+        let (url, fetches) = jwks_endpoint();
+        let mut validator = JwksValidator::new(url, 300);
+        validator.forced_refresh_interval = Duration::from_secs(3_600);
+        let _ = validator.rsa_key("first").await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        let _ = validator.rsa_key("second").await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "within the interval");
+        validator.forced_refresh_interval = Duration::ZERO;
+        let _ = validator.rsa_key("third").await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 3, "after the interval");
+    }
 
     #[test]
     fn test_jwt_claims_default_aegis_role() {

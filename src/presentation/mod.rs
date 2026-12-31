@@ -1,3 +1,4 @@
+pub mod body_places;
 pub mod control_plane;
 pub mod grpc;
 pub mod invocation;

@@ -1,6 +1,7 @@
 pub mod acting;
 pub mod api_spec;
 pub mod cli_tool;
+pub mod client_address;
 pub mod config_manifest;
 pub mod events;
 pub mod remote_mcp;

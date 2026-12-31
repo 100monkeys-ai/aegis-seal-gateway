@@ -24,6 +24,9 @@ pub struct ConfigMetadata {
 pub struct SealGatewayConfigSpec {
     #[serde(default)]
     pub network: GatewayNetworkConfig,
+    /// How the bodies of HTTP requests arrive. Absent: its defaults.
+    #[serde(default)]
+    pub request_bodies: RequestBodyLimits,
     #[serde(default)]
     pub database: GatewayDatabaseConfig,
     #[serde(default)]
@@ -105,6 +108,85 @@ pub struct GatewayNetworkConfig {
     /// whole. Default 8 MiB.
     #[serde(default = "default_seal_body_limit_bytes")]
     pub seal_body_limit_bytes: usize,
+    /// The peers whose `CF-Connecting-IP` names the client: our own proxy, as
+    /// an address or a CIDR block. Any other peer counts by its own address.
+    /// Default: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxies: Vec<String>,
+}
+
+/// `spec.request_bodies`: how the bodies of HTTP requests arrive, as in the
+/// orchestrator's configuration. The gateway has fewer places: with the
+/// largest bodies ([`DEFAULT_SEAL_BODY_LIMIT_BYTES`]) in all of them, they
+/// hold 256 MiB.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RequestBodyLimits {
+    /// The most a body may have without a place. Default 65536.
+    pub without_place_bytes: u64,
+    /// Places for larger bodies from outside while they arrive. Default 16.
+    pub places_outside: usize,
+    /// Places for larger bodies from private addresses, our own services
+    /// among them. Default 16.
+    pub places_inside: usize,
+    /// Of `places_outside`, the most one address has at a time. Default 4.
+    pub places_per_address: usize,
+    /// Of `places_inside`, the most one address has at a time. Default 8.
+    pub places_per_inside_address: usize,
+    /// How long a body waits for a place before it is refused. Default 5.
+    pub place_wait_secs: u64,
+    /// How long a body may take to arrive, the wait not counted. Default 60.
+    pub complete_within_secs: u64,
+}
+
+impl Default for RequestBodyLimits {
+    fn default() -> Self {
+        Self {
+            without_place_bytes: 64 * 1024,
+            places_outside: 16,
+            places_inside: 16,
+            places_per_address: 4,
+            places_per_inside_address: 8,
+            place_wait_secs: 5,
+            complete_within_secs: 60,
+        }
+    }
+}
+
+impl RequestBodyLimits {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for (name, for_one, places) in [
+            (
+                "places_per_address",
+                self.places_per_address,
+                self.places_outside,
+            ),
+            (
+                "places_per_inside_address",
+                self.places_per_inside_address,
+                self.places_inside,
+            ),
+        ] {
+            if !(1..=places).contains(&for_one) {
+                anyhow::bail!(
+                    "spec.request_bodies.{name} must be between 1 and the {places} places there are, got {for_one}"
+                );
+            }
+        }
+        if !(1..=600).contains(&self.complete_within_secs) {
+            anyhow::bail!(
+                "spec.request_bodies.complete_within_secs must be between 1 and 600, got {}",
+                self.complete_within_secs
+            );
+        }
+        if self.place_wait_secs > 60 {
+            anyhow::bail!(
+                "spec.request_bodies.place_wait_secs must be at most 60, got {}",
+                self.place_wait_secs
+            );
+        }
+        Ok(())
+    }
 }
 
 /// 8 MiB: room for a tool call's arguments, never the gateway's memory.
@@ -247,6 +329,7 @@ impl Default for GatewayNetworkConfig {
             grpc_bind_addr: default_grpc_bind_addr(),
             grpc_tls: None,
             seal_body_limit_bytes: default_seal_body_limit_bytes(),
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -442,6 +525,14 @@ impl SealGatewayConfigManifest {
                 self.spec.network.seal_body_limit_bytes = limit;
             }
         }
+        if let Ok(value) = std::env::var("SEAL_GATEWAY_TRUSTED_PROXIES") {
+            if !value.trim().is_empty() {
+                self.spec.network.trusted_proxies = value
+                    .split(',')
+                    .map(|proxy| proxy.trim().to_string())
+                    .collect();
+            }
+        }
         if let Ok(value) = std::env::var("SEAL_GATEWAY_DB") {
             if !value.trim().is_empty() {
                 self.spec.database.url = value;
@@ -569,6 +660,9 @@ impl SealGatewayConfigManifest {
         if self.spec.network.seal_body_limit_bytes == 0 {
             anyhow::bail!("spec.network.seal_body_limit_bytes must be greater than 0");
         }
+        crate::domain::client_address::parse_trusted_proxies(&self.spec.network.trusted_proxies)
+            .map_err(|why| anyhow::anyhow!(why))?;
+        self.spec.request_bodies.validate()?;
         if self.spec.database.url.trim().is_empty() {
             anyhow::bail!("spec.database.url cannot be empty");
         }
@@ -948,6 +1042,50 @@ spec:
             manifest.spec.cli.container_cli.as_deref(),
             Some("from-the-file")
         );
+    }
+
+    #[test]
+    fn a_gateway_can_change_how_it_takes_request_bodies_but_not_turn_it_off() {
+        let absent: RequestBodyLimits = serde_norway::from_str("{}").unwrap();
+        assert_eq!(SealGatewayConfigSpec::default().request_bodies, absent);
+        absent.validate().unwrap();
+        // The largest bodies in every place at once.
+        let places = absent.places_outside + absent.places_inside;
+        assert!(places * DEFAULT_SEAL_BODY_LIMIT_BYTES <= 256 * 1024 * 1024);
+        assert!(absent.places_per_address >= 4);
+        let more: RequestBodyLimits = serde_norway::from_str("places_outside: 128").unwrap();
+        assert_eq!(more.places_outside, 128);
+        assert_eq!(more.places_inside, absent.places_inside);
+        more.validate().unwrap();
+        for wrong in [
+            "places_outside: 0",
+            "places_inside: 0",
+            "places_per_address: 0",
+            "places_per_address: 17",
+            "places_per_inside_address: 17",
+            "complete_within_secs: 0",
+            "complete_within_secs: 601",
+            "place_wait_secs: 61",
+        ] {
+            let mut manifest = manifest_without("none");
+            manifest.validate().unwrap();
+            manifest.spec.request_bodies = serde_norway::from_str(wrong).unwrap();
+            assert!(manifest.validate().is_err(), "{wrong}");
+        }
+        assert!(serde_norway::from_str::<RequestBodyLimits>("places: 9").is_err());
+    }
+
+    #[test]
+    fn a_trusted_proxy_is_an_address_or_a_block_of_them() {
+        let mut manifest = manifest_without("none");
+        assert!(manifest.spec.network.trusted_proxies.is_empty());
+        manifest.spec.network.trusted_proxies = vec!["10.89.1.254".into(), "fd00::/8".into()];
+        manifest.validate().unwrap();
+        for wrong in ["edge", "10.0.0.0/33", ""] {
+            manifest.spec.network.trusted_proxies = vec![wrong.into()];
+            let refused = manifest.validate().unwrap_err().to_string();
+            assert!(refused.contains("trusted_proxies"), "{refused}");
+        }
     }
 
     #[test]

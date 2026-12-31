@@ -47,6 +47,10 @@ pub struct GatewayConfig {
     pub grpc_tls: Option<crate::domain::GatewayGrpcTlsConfig>,
     /// The largest body a SEAL route reads, in bytes.
     pub seal_body_limit_bytes: usize,
+    /// How the bodies of HTTP requests arrive.
+    pub request_bodies: crate::domain::RequestBodyLimits,
+    /// The peers whose `CF-Connecting-IP` names the client.
+    pub trusted_proxies: Vec<crate::domain::client_address::Cidr>,
     /// Remote MCP servers registered as data (AEGIS ADR-132 G1).
     pub mcp_servers: Vec<crate::domain::RemoteMcpServer>,
     /// The global security contexts `spec.security_contexts` declares.
@@ -107,6 +111,11 @@ impl GatewayConfig {
                 manifest.spec.auth.seal_jwt_jwks_uri.trim().to_string(),
                 manifest.spec.auth.jwks_cache_ttl_secs,
             ));
+
+        let trusted_proxies = crate::domain::client_address::parse_trusted_proxies(
+            &manifest.spec.network.trusted_proxies,
+        )
+        .map_err(|why| anyhow::anyhow!(why))?;
 
         Ok(Self {
             bind_addr: manifest.spec.network.bind_addr,
@@ -183,6 +192,8 @@ impl GatewayConfig {
                 .orchestrator_url
                 .filter(|value| !value.trim().is_empty()),
             seal_body_limit_bytes: manifest.spec.network.seal_body_limit_bytes,
+            request_bodies: manifest.spec.request_bodies,
+            trusted_proxies,
             grpc_tls: manifest.spec.network.grpc_tls,
             mcp_servers,
             security_contexts,

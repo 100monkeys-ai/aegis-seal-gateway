@@ -13,6 +13,28 @@ spec:
     # grpc_tls:
     #   cert_path: "/etc/aegis/tls/seal-gateway.crt"
     #   key_path: "/etc/aegis/tls/seal-gateway.key"
+    # The proxy in front, as an address or a CIDR block: only its
+    # CF-Connecting-IP names the client. Without it every client behind the
+    # proxy shares the proxy's places (request_bodies below).
+    # trusted_proxies: ["10.89.0.254"]
+
+  # How the bodies of HTTP requests arrive. A body larger than
+  # without_place_bytes needs a place while it arrives; one that gets none in
+  # time is answered 429, and one that is not complete in time 408. With the
+  # largest bodies (8 MiB) in all of them, these places hold 256 MiB. Omit the
+  # block for these defaults.
+  request_bodies:
+    without_place_bytes: 65536
+    # Places for senders from outside, and the most one address has.
+    places_outside: 16
+    places_per_address: 4
+    # Places for private addresses, and the most one address has.
+    places_inside: 16
+    places_per_inside_address: 8
+    # Seconds a body waits for a place.
+    place_wait_secs: 5
+    # Seconds a body may take to arrive, the wait not counted.
+    complete_within_secs: 60
 
   database:
     url: "sqlite://gateway.db"

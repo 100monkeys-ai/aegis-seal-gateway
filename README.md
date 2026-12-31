@@ -149,6 +149,12 @@ spec:
 
 - `SEAL_GATEWAY_BIND` (default: `0.0.0.0:8089`)
 - `SEAL_GATEWAY_GRPC_BIND` (default: `0.0.0.0:50055`)
+- `SEAL_GATEWAY_TRUSTED_PROXIES` (default: none; `spec.network.trusted_proxies`)
+  — the proxy in front, as addresses or CIDR blocks separated by commas. Only
+  a request from there names its client, by `CF-Connecting-IP`; any other
+  counts by its own address. The limits on large request bodies
+  (`spec.request_bodies`, documented in `seal-gateway-config.yaml`) count by
+  that address.
 - `SEAL_GATEWAY_DB` (default: `sqlite://gateway.db`)
 - `SEAL_GATEWAY_OPERATOR_JWKS_URI` — Keycloak JWKS endpoint URL for operator JWT
   validation (required when auth enabled)

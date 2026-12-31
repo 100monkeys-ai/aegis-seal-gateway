@@ -3,6 +3,8 @@ mod domain;
 mod infrastructure;
 mod presentation;
 #[cfg(test)]
+mod request_body_tests;
+#[cfg(test)]
 mod seal_refusal_tests;
 #[cfg(test)]
 mod seal_replay_tests;
@@ -39,6 +41,7 @@ use infrastructure::persistence::postgres::PostgresStore;
 use infrastructure::persistence::sqlite::SqliteStore;
 use infrastructure::persistence::EventStore;
 use infrastructure::security_contexts::default_security_contexts;
+use presentation::body_places::{hold_large_bodies, BodyPlaces};
 use presentation::control_plane::*;
 use presentation::grpc::proto::gateway_invocation_service_server::GatewayInvocationServiceServer;
 use presentation::grpc::proto::tool_workflow_service_server::ToolWorkflowServiceServer;
@@ -180,6 +183,8 @@ async fn serve_until(
         // was dropped, which no caller does; stop rather than serve forever.
         let _ = stopped.wait_for(|stop| *stop).await;
     };
+    // The limits on request bodies count by the peer's address.
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     let (http_result, grpc_result) = tokio::join!(
         axum::serve(listener, app).with_graceful_shutdown(stopping(stopped.clone())),
         grpc_server
@@ -406,6 +411,11 @@ fn build_http_router(state: AppState) -> Router {
             .route("/ui/styles.css", get(ui::styles_css));
     }
 
+    let body_places = Arc::new(BodyPlaces::new(
+        state.config.request_bodies.clone(),
+        state.config.trusted_proxies.clone(),
+    ));
+
     // Default deny: the operator check wraps every route above, and the
     // fallback, and lets through only the public paths.
     let app = app
@@ -414,6 +424,14 @@ fn build_http_router(state: AppState) -> Router {
             require_operator,
         ))
         .with_state(state);
+
+    // Outside the operator check: the SEAL routes read a body before they
+    // know its sender, and a refused body is answered here, whatever its
+    // handler made of it.
+    let app = app.layer(middleware::from_fn_with_state(
+        body_places,
+        hold_large_bodies,
+    ));
 
     // HTTP metrics middleware is applied last so `MatchedPath` is populated
     // for every route by the time the middleware runs (ADR-058 §HTTP labels).

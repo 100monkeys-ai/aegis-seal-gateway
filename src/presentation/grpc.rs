@@ -1018,6 +1018,8 @@ mod tests {
             orchestrator_url: None,
             grpc_tls: None,
             seal_body_limit_bytes: crate::domain::config_manifest::DEFAULT_SEAL_BODY_LIMIT_BYTES,
+            request_bodies: Default::default(),
+            trusted_proxies: Vec::new(),
             mcp_servers: Vec::new(),
             security_contexts: Vec::new(),
             apis: Vec::new(),

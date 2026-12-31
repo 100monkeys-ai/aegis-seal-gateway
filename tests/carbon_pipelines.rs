@@ -59,6 +59,11 @@ const JOBS: &[(&str, &str, Job)] = &[
     ),
     (
         "docker-publish.yml",
+        "newest",
+        NotYet("asks which commit is main's newest for the publish that follows, and moves with it at the cutover"),
+    ),
+    (
+        "docker-publish.yml",
         "build-and-push",
         NotYet("publishing the image waits for the cutover (ADR-0229 D2)"),
     ),

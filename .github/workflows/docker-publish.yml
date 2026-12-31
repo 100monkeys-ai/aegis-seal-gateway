@@ -7,7 +7,9 @@ name: Docker Publish
 # that commit: this workflow starts when the CI workflow completes, and its
 # image job runs only when that CI run succeeded for a push to main of this
 # repository, building the commit CI tested (workflow_run.head_sha), so an
-# image CI rejected is never published. Release tags publish on their push,
+# image CI rejected is never published. Only main's newest commit is built
+# and deployed: an older commit's CI run, started again, ends here with a
+# notice (scripts/ci/deploy-gate.sh). Release tags publish on their push,
 # as before. After the image, the deploy job redeploys the seal-gateway pod
 # on nuclear-vm-1 by dispatching aegis-platform-deployment's deploy-pod.yml
 # (Zaru ADR-0038's Update of 2026-10-05) and watches that run to its end.
@@ -27,15 +29,45 @@ env:
   SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 jobs:
+  # Whether the commit CI tested is main's newest: the commit of CI's newest
+  # push run on main. Skipped for a release tag, which has no CI run.
+  newest:
+    name: Main's newest commit
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      deploy: ${{ steps.gate.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/ci
+      - name: Publish only main's newest commit
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          HEAD_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // empty')" || HEAD_SHA=""
+          HEAD_SHA="$HEAD_SHA" bash scripts/ci/deploy-gate.sh
+
   build-and-push:
     name: Build & Push Docker Image
     runs-on: ubuntu-latest
+    needs: [newest]
+    # !cancelled() replaces the success() GitHub would ask, which is false for
+    # a release tag, whose job newest is skipped.
     if: >-
-      github.event_name == 'push' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+      !cancelled() &&
+      (github.event_name == 'push' ||
+      needs.newest.outputs.deploy == 'true')
 
     permissions:
       contents: read
@@ -130,13 +162,29 @@ jobs:
     needs: [build-and-push]
     if: github.event_name == 'workflow_run'
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 45
     concurrency:
       group: deploy-seal-gateway
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/ci
+      # The build takes minutes and the group above queues without order, so
+      # it is asked again here, inside the group.
+      - name: Deploy only main's newest commit
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          HEAD_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // empty')" || HEAD_SHA=""
+          HEAD_SHA="$HEAD_SHA" bash scripts/ci/deploy-gate.sh
       - name: Dispatch deploy-pod and watch it
+        if: steps.gate.outputs.deploy == 'true'
         env:
           GH_TOKEN: ${{ secrets.AEGIS_DEPLOY_DISPATCH_TOKEN }}
           DEPLOY_REPO: 100monkeys-ai/aegis-platform-deployment

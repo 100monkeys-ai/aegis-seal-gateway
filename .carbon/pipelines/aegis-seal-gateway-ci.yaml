@@ -106,7 +106,8 @@ spec:
             # curl and its certificates for utoipa-swagger-ui's build script,
             # which downloads Swagger UI from GitHub.
             apt-get install -y --no-install-recommends cmake curl ca-certificates
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             cargo check --locked
             cargo clippy --all-targets --locked -- -D warnings
             # Every image is pulled from our registry (the same guard
@@ -144,7 +145,8 @@ spec:
             trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
             [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
             echo "tree-files $(find /workspace ! -type d | wc -l)"
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             cargo fmt --all -- --check
         env:
           CARGO_TERM_COLOR: always
@@ -183,7 +185,8 @@ spec:
             # curl and its certificates for utoipa-swagger-ui's build script,
             # which downloads Swagger UI from GitHub.
             apt-get install -y --no-install-recommends cmake procps curl ca-certificates
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             cargo test --locked
         env:
           CARGO_TERM_COLOR: always
@@ -238,7 +241,8 @@ spec:
             # curl and its certificates for utoipa-swagger-ui's build script,
             # which downloads Swagger UI from GitHub.
             apt-get install -y --no-install-recommends cmake curl ca-certificates
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             mkdir -p proto-vendor/aegis
             cp vendor/aegis-proto/proto/seal_gateway.proto proto-vendor/aegis/seal_gateway.proto
             cargo doc --locked --no-deps --document-private-items -p aegis-seal-gateway
@@ -279,7 +283,8 @@ spec:
             trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
             [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
             echo "tree-files $(find /workspace ! -type d | wc -l)"
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             # Into a root of its own, cached whole: cargo install refuses a
             # binary its install record does not name (zaru ITEM-1343).
             cargo install cargo-audit --locked --root /cache/tools

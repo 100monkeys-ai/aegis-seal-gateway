@@ -161,6 +161,26 @@ fn github_jobs() -> Vec<(String, String)> {
     jobs
 }
 
+/// Under `set -e` a command in front of `&&` may fail without ending the
+/// script. A step whose copy of the tree failed on one file went on in a
+/// folder without its files, and failed later with a sentence about another
+/// thing (aegis-architecture ITEM-566). So the copy stands on a line of its
+/// own.
+#[test]
+fn no_step_copies_its_tree_in_front_of_and() {
+    let dir = format!("{ROOT}/.carbon/pipelines");
+    for file in std::fs::read_dir(dir).unwrap() {
+        let path = file.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let hidden: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("cp ") && line.contains("&&"))
+            .collect();
+        assert!(hidden.is_empty(), "{}: {hidden:?}", path.display());
+    }
+}
+
 #[test]
 fn the_pipelines_are_this_trees_ci_and_nothing_else() {
     let mut names: Vec<String> = std::fs::read_dir(format!("{ROOT}/.carbon/pipelines"))

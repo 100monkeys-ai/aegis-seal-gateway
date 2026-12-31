@@ -195,3 +195,22 @@ impl GatewayConfig {
         Self::from_manifest(manifest)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gateway does not start on a container CLI that cannot answer
+    /// `--version` (ADR-082 section 2). `false` always exits with an error.
+    #[test]
+    fn a_broken_container_cli_stops_startup() {
+        let mut manifest = SealGatewayConfigManifest::default();
+        manifest.spec.cli.container_cli = Some("false".to_string());
+        let error = GatewayConfig::from_manifest(manifest)
+            .expect_err("the gateway started on a broken container CLI");
+        assert!(
+            error.to_string().contains("'false --version' exited"),
+            "startup stopped for another reason: {error}"
+        );
+    }
+}

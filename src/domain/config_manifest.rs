@@ -508,11 +508,8 @@ impl SealGatewayConfigManifest {
         if let Ok(value) = std::env::var("SEAL_GATEWAY_KEYCLOAK_CLIENT_SECRET") {
             self.spec.credentials.keycloak_client_secret = Some(value);
         }
-        if let Ok(value) = std::env::var("SEAL_GATEWAY_CONTAINER_CLI") {
-            if !value.trim().is_empty() {
-                self.spec.cli.container_cli = Some(value);
-            }
-        }
+        // `SEAL_GATEWAY_CONTAINER_CLI` is read in `resolve_container_cli`,
+        // after the file's value.
         if let Ok(value) = std::env::var("SEAL_GATEWAY_SEMANTIC_JUDGE_URL") {
             self.spec.cli.semantic_judge_url = Some(value);
         }
@@ -935,6 +932,22 @@ spec:
         assert_eq!(blank, outcome());
 
         std::fs::remove_dir_all(&folder).expect("remove the test's folder");
+    }
+
+    /// `cli.container_cli` comes before `SEAL_GATEWAY_CONTAINER_CLI`
+    /// (ADR-082 section 1): the variable is read where the binary is
+    /// resolved, and only when the file names none.
+    #[test]
+    fn the_container_cli_variable_does_not_replace_the_files_value() {
+        std::env::set_var("SEAL_GATEWAY_CONTAINER_CLI", "from-the-variable");
+        let mut manifest = manifest_without("none");
+        manifest.spec.cli.container_cli = Some("from-the-file".to_string());
+        manifest.apply_env_overrides();
+        std::env::remove_var("SEAL_GATEWAY_CONTAINER_CLI");
+        assert_eq!(
+            manifest.spec.cli.container_cli.as_deref(),
+            Some("from-the-file")
+        );
     }
 
     #[test]

@@ -263,11 +263,10 @@ spec:
         transitions: []
 
       # ---- security.yml rust-audit: Rust Security Audit -------------------
-      # rustsec/audit-check runs cargo-audit over Cargo.lock with
+      # GitHub's job runs a pinned release of cargo-audit over Cargo.lock with
       # .cargo/audit.toml's ignores; here cargo-audit is installed from
       # crates.io and run the same way. It fetches the RustSec advisory
-      # database from GitHub. audit-check's GitHub check annotations and
-      # issues have no counterpart: the run's log carries the findings.
+      # database from GitHub. The run's log carries the findings.
       RUST_AUDIT:
         kind: ContainerRun
         name: Rust Security Audit

@@ -892,8 +892,8 @@ fn explorer_body(spec_id: &str) -> Value {
 
 /// zaru ITEM-1526: a static credential is read under the prefix of the tenant
 /// that registered it, whatever its key names, and a global registration's
-/// under its own key, whoever calls. Red first: on trunk a tenant's key is
-/// read as it stands, so it reads any tenant's secret.
+/// under its own key. Each is called by its owner: the explorer reaches no
+/// other's.
 #[tokio::test]
 async fn a_tenants_static_credential_is_read_under_its_own_prefix() {
     let (openbao, paths) = recording_openbao().await;
@@ -914,10 +914,25 @@ async fn a_tenants_static_credential_is_read_under_its_own_prefix() {
         paths.lock().expect("paths").clear();
         // The API itself is not there to answer; the credential is read first.
         let _ = gw
-            .call(Method::POST, "/v1/explorer", A, Some(explorer_body(id)))
+            .call(Method::POST, "/v1/explorer", owner, Some(explorer_body(id)))
             .await;
         assert_eq!(*paths.lock().expect("paths"), [read], "{owner:?} {key}");
     }
+}
+
+/// A global API carries the platform's credential, so a tenant's call to it
+/// answers 404 and OpenBao is asked for nothing.
+#[tokio::test]
+async fn a_tenants_call_reads_no_credential_of_a_global_api() {
+    let (openbao, paths) = recording_openbao().await;
+    let gw = Gateway::with_openbao(openbao).await;
+    let id = gw.spec("shared", SYSTEM).await;
+    let (status, value) = gw
+        .call(Method::POST, "/v1/explorer", A, Some(explorer_body(&id)))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    let asked = paths.lock().expect("paths").clone();
+    assert!(asked.is_empty(), "{asked:?}");
 }
 
 /// A workspace's own API never acts with a person's credential (AEGIS

@@ -535,8 +535,8 @@ impl CliEngine {
             stdout = scrub(&stdout, proxy.token.as_bytes());
             stderr = scrub(&stderr, proxy.token.as_bytes());
         }
-        stdout.truncate(CLI_OUTPUT_CAP_BYTES);
-        stderr.truncate(CLI_OUTPUT_CAP_BYTES);
+        let stdout_cut = cut_to_cap(&mut stdout, stdout_read > keep as u64);
+        let stderr_cut = cut_to_cap(&mut stderr, stderr_read > keep as u64);
 
         let status = status_res
             .map_err(|e| GatewayError::Internal(format!("failed to wait process: {e}")))?;
@@ -567,8 +567,8 @@ impl CliEngine {
 
         Ok(json!({
             "exit_code": code,
-            "stdout": String::from_utf8_lossy(&stdout).to_string(),
-            "stderr": String::from_utf8_lossy(&stderr).to_string()
+            "stdout": answered_text(&stdout, stdout_cut),
+            "stderr": answered_text(&stderr, stderr_cut)
         }))
     }
 }
@@ -758,6 +758,28 @@ where
         }
     }
     (kept, read)
+}
+
+/// Cut a scrubbed stream to the cap. Answers whether any of the stream is
+/// missing: cut here, or `dropped` while it was read, which its length no
+/// longer shows once scrubbing has made it shorter.
+fn cut_to_cap(output: &mut Vec<u8>, dropped: bool) -> bool {
+    let cut = dropped || output.len() > CLI_OUTPUT_CAP_BYTES;
+    output.truncate(CLI_OUTPUT_CAP_BYTES);
+    cut
+}
+
+/// A stream as the answer carries it. One that was cut ends in a line of its
+/// own that says so, or its reader takes the part for the whole.
+fn answered_text(output: &[u8], cut: bool) -> String {
+    let mut text = String::from_utf8_lossy(output).into_owned();
+    if cut {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("[output cut at {CLI_OUTPUT_CAP_BYTES} bytes]"));
+    }
+    text
 }
 
 /// Remove a tool's container by name, whatever state it is in; a failure is
@@ -2056,6 +2078,70 @@ esac
             kept.capacity() <= 2 * 1_048_576,
             "{} bytes held for a 1 MiB cap",
             kept.capacity()
+        );
+    }
+
+    const CUT_LINE: &str = "[output cut at 1048576 bytes]";
+
+    /// A shell command that prints `bytes` times the letter `a`.
+    fn print_bytes(bytes: usize) -> String {
+        format!("head -c {bytes} /dev/zero | tr '\\0' a")
+    }
+
+    /// A stream cut at the cap ends in a line that says so, and only that
+    /// stream; one of exactly the cap is whole and says nothing.
+    #[tokio::test]
+    async fn a_stream_past_the_cap_ends_in_a_line_that_says_it_was_cut() {
+        let cap = 1_048_576;
+        let whole = "a".repeat(cap);
+        let cut = format!("{whole}\n{CUT_LINE}");
+        let streams = [("stdout", "stderr", ""), ("stderr", "stdout", " >&2")];
+        for (bytes, expected) in [(cap, &whole), (cap + 1, &cut), (3 * cap, &cut)] {
+            for (stream, other, redirect) in streams {
+                let rig = Rig::new(None).await;
+                stand_in(&rig, &format!("{{ {}; }}{redirect}", print_bytes(bytes)));
+                let answer = rig.engine.invoke(rig.invocation(None)).await.expect("runs");
+                let printed = answer[stream].as_str().expect("text");
+                assert!(
+                    printed == expected.as_str(),
+                    "{bytes} bytes on {stream}: {} bytes answered, ending in {:?}",
+                    printed.len(),
+                    &printed[printed.len().saturating_sub(40)..]
+                );
+                assert_eq!(answer[other], "", "{bytes} bytes on {stream}");
+                // The record counts what the tool printed, not the line.
+                let events = rig.events.0.lock().await.join("\n");
+                assert!(
+                    events.contains(&format!(r#""{stream}_bytes":{cap}"#)),
+                    "{events}"
+                );
+            }
+        }
+    }
+
+    /// Masking a secret can make what was kept shorter than the cap. The
+    /// output was cut all the same, and says so.
+    #[tokio::test]
+    async fn a_cut_stream_says_so_when_masking_made_it_shorter_than_the_cap() {
+        let rig = Rig::new(tenant_secret()).await;
+        stand_in(
+            &rig,
+            &format!(
+                "printf '%s %s ' \"${ENV}\" \"${ENV}\"; {}",
+                print_bytes(2 * 1_048_576)
+            ),
+        );
+        let answer = rig
+            .engine
+            .invoke(rig.invocation(Some(rig.sealed_for("exec-1"))))
+            .await
+            .expect("runs");
+        let printed = answer["stdout"].as_str().expect("text");
+        assert!(printed.starts_with("[REDACTED] [REDACTED] aaa"));
+        assert!(
+            printed.ends_with(&format!("a\n{CUT_LINE}")),
+            "ends in {:?}",
+            &printed[printed.len().saturating_sub(40)..]
         );
     }
 }

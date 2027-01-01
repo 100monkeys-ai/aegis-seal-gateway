@@ -452,7 +452,7 @@ mod tests {
     async fn a_response_and_the_values_answered_from_it_are_held_to_a_size() {
         let mib = 1024 * 1024;
         let long = explorer_of(json!("x".repeat(8 * mib))).await;
-        let refused = ask(&long, &["$.none"]).await.err().expect("refused");
+        let refused = ask(&long, &["$.none"]).await.expect_err("refused");
         assert!(refused.to_string().contains("8 MiB"), "{refused}");
 
         let order = json!({"a": "x".repeat(4 * mib), "b": {"b": "x".repeat(2 * mib)}});
@@ -461,7 +461,7 @@ mod tests {
             assert!(ask(&explorer, &fields).await.is_ok(), "{fields:?}");
         }
         for fields in [vec!["$.a", "$['a']"], vec!["$.a", "$..b"]] {
-            let refused = ask(&explorer, &fields).await.err().expect("refused");
+            let refused = ask(&explorer, &fields).await.expect_err("refused");
             assert!(refused.to_string().contains("together"), "{refused}");
         }
     }

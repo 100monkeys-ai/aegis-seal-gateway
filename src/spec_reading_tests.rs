@@ -83,9 +83,10 @@ async fn only_the_view_of_a_spec_reads_its_document() {
             on_error: StepErrorPolicy::AbortWorkflow,
         }],
     };
-    register_workflow(State(state.clone()), registrar(), Json(workflow))
+    let Json(registered) = register_workflow(State(state.clone()), registrar(), Json(workflow))
         .await
         .expect("the workflow is registered");
+    assert!(registered["id"].is_string(), "{registered}");
 
     // Both come as far as the dial.
     let caller = InternalCaller::acting_for("", None, IdentityKind::ServiceAccount)
@@ -121,8 +122,9 @@ async fn only_the_view_of_a_spec_reads_its_document() {
         .await
         .expect("the source is known");
     assert_eq!(again["id"], made["id"]);
-    delete_spec(State(state), registrar(), Path(id))
+    let Json(deleted) = delete_spec(State(state), registrar(), Path(id))
         .await
         .expect("the spec is deleted");
+    assert_eq!(deleted, json!({"deleted": true}));
     let _ = std::fs::remove_dir_all(dir);
 }

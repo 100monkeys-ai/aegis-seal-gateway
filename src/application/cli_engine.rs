@@ -527,16 +527,18 @@ impl CliEngine {
 
         let ((mut stdout, stdout_read), (mut stderr, stderr_read), status_res) =
             run_output.map_err(|_| GatewayError::CliTimeout)?;
+        let stdout_dropped = stdout_read > keep as u64;
+        let stderr_dropped = stderr_read > keep as u64;
         if let Some((_, value)) = &secret {
-            stdout = scrub(&stdout, value.as_bytes());
-            stderr = scrub(&stderr, value.as_bytes());
+            stdout = scrub(&stdout, value.as_bytes(), stdout_dropped);
+            stderr = scrub(&stderr, value.as_bytes(), stderr_dropped);
         }
         if let Some(proxy) = proxy {
-            stdout = scrub(&stdout, proxy.token.as_bytes());
-            stderr = scrub(&stderr, proxy.token.as_bytes());
+            stdout = scrub(&stdout, proxy.token.as_bytes(), stdout_dropped);
+            stderr = scrub(&stderr, proxy.token.as_bytes(), stderr_dropped);
         }
-        let stdout_cut = cut_to_cap(&mut stdout, stdout_read > keep as u64);
-        let stderr_cut = cut_to_cap(&mut stderr, stderr_read > keep as u64);
+        let stdout_cut = cut_to_cap(&mut stdout, stdout_dropped);
+        let stderr_cut = cut_to_cap(&mut stderr, stderr_dropped);
 
         let status = status_res
             .map_err(|e| GatewayError::Internal(format!("failed to wait process: {e}")))?;
@@ -800,8 +802,11 @@ async fn remove_container(container_cli: &str, name: &str) {
     }
 }
 
-/// `output` with every occurrence of `secret` replaced by `[REDACTED]`.
-fn scrub(output: &[u8], secret: &[u8]) -> Vec<u8> {
+/// `output` with every occurrence of `secret` replaced by `[REDACTED]`. When
+/// the rest of the stream was `dropped`, `output` can end inside an occurrence:
+/// an end that is a beginning of `secret` is left out. The margin kept past the
+/// cap does not hide it, because each replacement moves the end up.
+fn scrub(output: &[u8], secret: &[u8], dropped: bool) -> Vec<u8> {
     const MARK: &[u8] = b"[REDACTED]";
     if secret.is_empty() {
         return output.to_vec();
@@ -812,6 +817,8 @@ fn scrub(output: &[u8], secret: &[u8]) -> Vec<u8> {
         if output[i..].starts_with(secret) {
             out.extend_from_slice(MARK);
             i += secret.len();
+        } else if dropped && secret.starts_with(&output[i..]) {
+            break;
         } else {
             out.push(output[i]);
             i += 1;
@@ -2142,6 +2149,98 @@ esac
             printed.ends_with(&format!("a\n{CUT_LINE}")),
             "ends in {:?}",
             &printed[printed.len().saturating_sub(40)..]
+        );
+    }
+
+    /// What is kept of a stream can end inside the tool's secret. The answer
+    /// ends before it, on either stream.
+    #[tokio::test]
+    async fn a_cut_stream_ends_before_a_secret_that_is_not_whole() {
+        let fill = 1_048_576 - CANARY.len() - 5;
+        let expected = format!("[REDACTED][REDACTED]{}\n{CUT_LINE}", "a".repeat(fill));
+        for (stream, redirect) in [("stdout", ""), ("stderr", " >&2")] {
+            let rig = Rig::new(tenant_secret()).await;
+            stand_in(
+                &rig,
+                &format!(
+                    "{{ printf '%s%s' \"${ENV}\" \"${ENV}\"; {}; printf '%s' \"${ENV}\"; {}; }}{redirect}",
+                    print_bytes(fill),
+                    print_bytes(100)
+                ),
+            );
+            let answer = rig
+                .engine
+                .invoke(rig.invocation(Some(rig.sealed_for("exec-1"))))
+                .await
+                .expect("runs");
+            let printed = answer[stream].as_str().expect("text");
+            assert!(
+                printed == expected,
+                "{stream}: {} bytes answered, ending in {:?}",
+                printed.len(),
+                &printed[printed.len().saturating_sub(60)..]
+            );
+        }
+    }
+
+    /// Only the end of a stream whose rest was dropped is left out, and never
+    /// part of an occurrence that is whole.
+    #[test]
+    fn scrub_leaves_out_only_an_end_that_begins_the_secret() {
+        let cases: [(&str, &str, bool, &str); 6] = [
+            ("x abc", "abcab", true, "x "),
+            ("x abc", "abcab", false, "x abc"),
+            ("x abcab", "abcab", true, "x [REDACTED]"),
+            ("x aaaaaa", "aaaa", true, "x [REDACTED]"),
+            ("abc x", "abcab", true, "abc x"),
+            ("x abc", "", true, "x abc"),
+        ];
+        for (output, secret, dropped, expected) in cases {
+            let scrubbed = super::scrub(output.as_bytes(), secret.as_bytes(), dropped);
+            assert_eq!(
+                String::from_utf8_lossy(&scrubbed),
+                expected,
+                "{output:?} without {secret:?}, dropped: {dropped}"
+            );
+        }
+    }
+
+    /// The same holds for the token of the call's egress proxy.
+    #[tokio::test]
+    async fn a_cut_stream_ends_before_a_proxy_token_that_is_not_whole() {
+        let rig = Rig::with(
+            None,
+            vec!["api.cloudflare.com".to_string()],
+            Some(EGRESS_NETWORK),
+        )
+        .await;
+        let script = rig.read("container-cli");
+        let first_print = r#"printf '%s' "$HTTPS_PROXY" > "$d/https-proxy""#;
+        assert!(script.contains(first_print), "{script}");
+        let body = r#"t=$(cat "$d/proxy-token")
+    printf '%s%s' "$t" "$t"
+    head -c $((1048576 - ${#t} - 5)) /dev/zero | tr '\0' z
+    printf '%s' "$t"
+    head -c 100 /dev/zero | tr '\0' z
+    exit 0"#;
+        std::fs::write(
+            rig.dir.join("container-cli"),
+            script.replace(first_print, body),
+        )
+        .expect("write stand-in");
+
+        let mut invocation = rig.invocation(None);
+        invocation.cli_egress = egress(crate::domain::CliEgressMode::Open);
+        let answer = rig.engine.invoke(invocation).await.expect("runs");
+        let token = rig.read("proxy-token");
+        let fill = 1_048_576 - token.len() - 5;
+        let expected = format!("[REDACTED][REDACTED]{}\n{CUT_LINE}", "z".repeat(fill));
+        let printed = answer["stdout"].as_str().expect("text");
+        assert!(
+            printed == expected,
+            "{} bytes answered, ending in {:?}",
+            printed.len(),
+            &printed[printed.len().saturating_sub(60)..]
         );
     }
 }

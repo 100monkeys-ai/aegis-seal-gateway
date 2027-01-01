@@ -417,10 +417,27 @@ impl Default for GatewayUiConfig {
 }
 
 impl SealGatewayConfigManifest {
+    /// Reads the manifest at `path`. An error names the file and, when it does
+    /// not parse, the line and column; the YAML reader's own text is left out,
+    /// because it can quote the file's values.
     pub fn from_yaml_file(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
-        let content = std::fs::read_to_string(path)?;
-        let mut config: Self = serde_norway::from_str(&content)?;
+        let content = std::fs::read_to_string(path).map_err(|error| {
+            anyhow::anyhow!(
+                "the configuration file {} cannot be read: {error}",
+                path.display()
+            )
+        })?;
+        let mut config: Self = serde_norway::from_str(&content).map_err(|error| {
+            let place = error
+                .location()
+                .map(|at| format!(" at line {}, column {}", at.line(), at.column()))
+                .unwrap_or_default();
+            anyhow::anyhow!(
+                "the configuration file {} is not a valid gateway configuration{place}",
+                path.display()
+            )
+        })?;
         config.resolve_env_refs();
         let folder = path.parent().unwrap_or(Path::new(""));
         for api in &mut config.spec.apis {
@@ -1046,6 +1063,46 @@ spec:
         assert_eq!(blank, outcome());
 
         std::fs::remove_dir_all(&folder).expect("remove the test's folder");
+    }
+
+    /// The refusal says which file and where in it, in the gateway's own words.
+    #[test]
+    fn a_file_that_does_not_parse_is_refused_by_its_path_and_the_place_in_it() {
+        const VALUE: &str = "marked-value";
+        let folder =
+            std::env::temp_dir().join(format!("seal-gateway-parse-place-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder for the test");
+        let path = folder.join("wrong-type.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                "apiVersion: seal.100monkeys.ai/v1\nkind: SealGatewayConfig\nmetadata:\n  name: g\nspec:\n  auth:\n    jwks_cache_ttl_secs: {VALUE}\n"
+            ),
+        )
+        .expect("write the file");
+
+        let error = SealGatewayConfigManifest::from_yaml_file(&path)
+            .expect_err("a text where a number belongs is refused");
+        // `main` returns the error, which prints it with `{:?}`.
+        for refused in [format!("{error:#}"), format!("{error:?}")] {
+            assert!(refused.contains(&path.display().to_string()), "{refused}");
+            assert!(refused.contains("line 7, column 26"), "{refused}");
+            assert!(!refused.contains(VALUE), "{refused}");
+        }
+
+        std::fs::remove_dir_all(&folder).expect("remove the test's folder");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_refused_by_its_path() {
+        let path = std::env::temp_dir().join(format!(
+            "seal-gateway-no-such-file-{}.yaml",
+            std::process::id()
+        ));
+        let refused = SealGatewayConfigManifest::from_yaml_file(&path)
+            .expect_err("there is no such file")
+            .to_string();
+        assert!(refused.contains(&path.display().to_string()), "{refused}");
     }
 
     /// `cli.container_cli` comes before `SEAL_GATEWAY_CONTAINER_CLI`

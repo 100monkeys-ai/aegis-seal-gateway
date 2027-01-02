@@ -204,105 +204,89 @@ impl WorkflowEngine {
             })?;
 
             let url = format!("{}{}", spec.base_url.trim_end_matches('/'), op.path);
-            let step_result = self
-                .http_client
-                .execute(
-                    &op.method,
-                    &url,
-                    &credential_headers,
-                    Some(body_value.clone()),
-                    max_response_size,
-                )
-                .await;
+            let mut tries_left = match step.on_error {
+                StepErrorPolicy::RetryN(retries) => retries,
+                StepErrorPolicy::AbortWorkflow | StepErrorPolicy::Continue => 0,
+            };
+            let (http_status, outcome) = loop {
+                let answer = self
+                    .http_client
+                    .execute_for_result(
+                        &op.method,
+                        &url,
+                        &credential_headers,
+                        Some(body_value.clone()),
+                        max_response_size,
+                    )
+                    .await;
+                let (http_status, outcome, may_pass) = match answer {
+                    Ok((status, Some(response))) => (Some(status), Ok(response), false),
+                    Ok((status, None)) => {
+                        let refused = GatewayError::refused(
+                            RefusalCode::RemoteToolError,
+                            format!("The API answered {status} to the step '{}'.", step.name),
+                        );
+                        (Some(status), Err(refused), may_pass_by_itself(status))
+                    }
+                    // A call that got no answer may work next time. One whose
+                    // answer is too large or cannot be read was carried out: a
+                    // further call would run the operation again.
+                    Err(err) => {
+                        let may_pass = matches!(err, GatewayError::Http(_));
+                        (None, Err(err), may_pass)
+                    }
+                };
+                if !may_pass || tries_left == 0 {
+                    break (http_status, outcome);
+                }
+                tries_left -= 1;
+            };
 
-            match step_result {
-                Ok((status, response)) => {
-                    last_response = response.clone();
+            if let Some(http_status) = http_status {
+                self.event_store
+                    .append_event(
+                        "WorkflowStepExecuted",
+                        &serde_json::to_value(GatewayEvent::WorkflowStepExecuted {
+                            workflow_id: workflow.id,
+                            execution_id: execution_id.to_string(),
+                            step_name: step.name.clone(),
+                            http_status,
+                            duration_ms: step_start.elapsed().as_millis() as u64,
+                            executed_at: chrono::Utc::now(),
+                        })?,
+                    )
+                    .await?;
+            }
+
+            match outcome {
+                Ok(response) => {
                     self.extract_state(
                         step.name.as_str(),
                         &response,
                         &step.extractors,
                         &mut state,
                     )?;
-
+                    last_response = response;
+                }
+                // Where the policy refuses the response, the workflow does not
+                // go on without it.
+                Err(err)
+                    if matches!(step.on_error, StepErrorPolicy::Continue)
+                        && !matches!(err, GatewayError::ResponseTooLarge { .. }) => {}
+                Err(err) => {
                     self.event_store
                         .append_event(
-                            "WorkflowStepExecuted",
-                            &serde_json::to_value(GatewayEvent::WorkflowStepExecuted {
+                            "WorkflowInvocationFailed",
+                            &serde_json::to_value(GatewayEvent::WorkflowInvocationFailed {
                                 workflow_id: workflow.id,
                                 execution_id: execution_id.to_string(),
-                                step_name: step.name.clone(),
-                                http_status: status,
-                                duration_ms: step_start.elapsed().as_millis() as u64,
-                                executed_at: chrono::Utc::now(),
+                                failed_step: step.name.clone(),
+                                reason: err.to_string(),
+                                failed_at: chrono::Utc::now(),
                             })?,
                         )
                         .await?;
-                }
-                Err(mut err) => {
-                    let should_abort = match step.on_error {
-                        // The policy refuses the call: the workflow neither
-                        // goes on without the response nor asks for it again.
-                        _ if matches!(err, GatewayError::ResponseTooLarge { .. }) => true,
-                        StepErrorPolicy::AbortWorkflow => true,
-                        StepErrorPolicy::Continue => false,
-                        // Over the client's own limit: a further call would
-                        // run the operation again, for the same answer.
-                        StepErrorPolicy::RetryN(_)
-                            if matches!(err, GatewayError::Refused { .. }) =>
-                        {
-                            true
-                        }
-                        StepErrorPolicy::RetryN(retries) => {
-                            let mut attempt = 0u8;
-                            let mut success = false;
-                            while attempt < retries {
-                                attempt += 1;
-                                match self
-                                    .http_client
-                                    .execute(
-                                        &op.method,
-                                        &url,
-                                        &credential_headers,
-                                        Some(body_value.clone()),
-                                        max_response_size,
-                                    )
-                                    .await
-                                {
-                                    Ok((_, response)) => {
-                                        last_response = response;
-                                        success = true;
-                                        break;
-                                    }
-                                    Err(
-                                        refused @ (GatewayError::ResponseTooLarge { .. }
-                                        | GatewayError::Refused { .. }),
-                                    ) => {
-                                        err = refused;
-                                        break;
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
-                            !success
-                        }
-                    };
-
-                    if should_abort {
-                        self.event_store
-                            .append_event(
-                                "WorkflowInvocationFailed",
-                                &serde_json::to_value(GatewayEvent::WorkflowInvocationFailed {
-                                    workflow_id: workflow.id,
-                                    execution_id: execution_id.to_string(),
-                                    failed_step: step.name.clone(),
-                                    reason: err.to_string(),
-                                    failed_at: chrono::Utc::now(),
-                                })?,
-                            )
-                            .await?;
-                        return Err(err);
-                    }
+                    return Err(err);
                 }
             }
         }
@@ -360,6 +344,13 @@ fn not_rendered(step: &str, why: NotRendered) -> GatewayError {
         NotRendered::Refused(why) => GatewayError::Validation(format!("step '{step}': {why}")),
         NotRendered::Failed(e) => e.into(),
     }
+}
+
+/// Whether an API's refusal may pass by itself, so that asking again can help:
+/// it was too slow, too busy or broken. Any other says what is wrong with the
+/// request, which stays the same.
+fn may_pass_by_itself(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
 }
 
 fn resolve_credential_path_for_session(
@@ -423,13 +414,13 @@ mod response_size_tests {
 
     /// An OpenBao and an API in one, whose every operation answers a JSON body
     /// of `ANSWER_BYTES`, and the count of calls the API got. While the flag is
-    /// set, the next call takes it down and gets a body that is no JSON. The
-    /// number is the bytes of a JSON body from then on.
+    /// set, the next call takes it down and is answered 503. The number is the
+    /// bytes of a JSON body from then on.
     async fn upstream() -> (String, Arc<AtomicUsize>, Arc<AtomicBool>, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = calls.clone();
-        let no_json_next = Arc::new(AtomicBool::new(false));
-        let no_json = no_json_next.clone();
+        let busy_next = Arc::new(AtomicBool::new(false));
+        let busy = busy_next.clone();
         let answer_bytes = Arc::new(AtomicUsize::new(ANSWER_BYTES as usize));
         let bytes = answer_bytes.clone();
         let app = axum::Router::new()
@@ -437,8 +428,8 @@ mod response_size_tests {
                 "/api/items",
                 axum::routing::post(move || async move {
                     counted.fetch_add(1, Ordering::SeqCst);
-                    if no_json.swap(false, Ordering::SeqCst) {
-                        return "oops".into_response();
+                    if busy.swap(false, Ordering::SeqCst) {
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
                     let bytes = bytes.load(Ordering::SeqCst);
                     let padding = "a".repeat(bytes - r#"{"a":""}"#.len());
@@ -452,7 +443,7 @@ mod response_size_tests {
         let address = listener.local_addr().expect("addr");
         tokio::spawn(async move { axum::serve(listener, app).await });
         let url = format!("http://{address}");
-        (url, calls, no_json_next, answer_bytes)
+        (url, calls, busy_next, answer_bytes)
     }
 
     /// A response over the limit refuses the call, whatever the step's
@@ -462,7 +453,7 @@ mod response_size_tests {
         let dir = std::env::temp_dir().join(format!("gw-response-size-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let database = format!("sqlite://{}", dir.join("gateway.db").display());
-        let (url, calls, no_json_next, answer_bytes) = upstream().await;
+        let (url, calls, busy_next, answer_bytes) = upstream().await;
         let mut config = gateway_config_trusting_test_keys(&database);
         config.openbao_addr = Some(url.clone());
         config.openbao_token = Some("openbao-test-token".to_string());
@@ -539,7 +530,7 @@ mod response_size_tests {
         }
 
         // The same holds for the answer to a retry.
-        no_json_next.store(true, Ordering::SeqCst);
+        busy_next.store(true, Ordering::SeqCst);
         let before = calls.load(Ordering::SeqCst);
         let answer = run(StepErrorPolicy::RetryN(3), Some(ANSWER_BYTES - 1)).await;
         assert!(
@@ -551,8 +542,8 @@ mod response_size_tests {
         // An answer over the client's own limit is not asked for again. It is
         // the API's failure, so a step that goes on after one goes on.
         answer_bytes.store(8 * 1024 * 1024 + 1, Ordering::SeqCst);
-        for no_json_first in [false, true] {
-            no_json_next.store(no_json_first, Ordering::SeqCst);
+        for busy_first in [false, true] {
+            busy_next.store(busy_first, Ordering::SeqCst);
             let before = calls.load(Ordering::SeqCst);
             let answer = run(StepErrorPolicy::RetryN(3), None).await;
             assert!(
@@ -560,7 +551,7 @@ mod response_size_tests {
                 "{answer:?}"
             );
             let asked = calls.load(Ordering::SeqCst) - before;
-            assert_eq!(asked, 1 + usize::from(no_json_first));
+            assert_eq!(asked, 1 + usize::from(busy_first));
         }
         let answer = run(StepErrorPolicy::AbortWorkflow, None).await;
         assert!(
@@ -576,6 +567,13 @@ mod response_size_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{ApiSpec, CredentialRef, OperationSpec, WorkflowStep};
+    use crate::infrastructure::persistence::sqlite::SqliteStore;
+    use crate::infrastructure::test_tokens::gateway_config_trusting_test_keys;
+    use axum::http::{StatusCode, Uri};
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use std::sync::Mutex;
 
     #[test]
     fn human_delegated_requires_security_context_capability() {
@@ -642,5 +640,217 @@ mod tests {
         };
         let label = target_service_from_credential_path(&path);
         assert_eq!(label, "openai");
+    }
+
+    /// The upstream API of the workflow tests: `answers` in order for each
+    /// path, then 200 `{}`; and every call it was sent.
+    struct Upstream {
+        engine: WorkflowEngine,
+        workflow: ToolWorkflow,
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+        events: Arc<Events>,
+    }
+
+    #[derive(Default)]
+    struct Events(Mutex<Vec<(String, Value)>>);
+
+    #[async_trait::async_trait]
+    impl EventStore for Events {
+        async fn append_event(
+            &self,
+            event_type: &str,
+            payload: &Value,
+        ) -> Result<(), GatewayError> {
+            let event = (event_type.to_string(), payload.clone());
+            self.0.lock().unwrap().push(event);
+            Ok(())
+        }
+    }
+
+    impl Upstream {
+        /// A workflow of two steps: `create` under `on_error`, which keeps the
+        /// `id` it is answered, then `use`, whose body carries that id.
+        async fn answering(on_error: StepErrorPolicy, create: &[(u16, Value)]) -> Self {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let answers = Arc::new(Mutex::new(create.to_vec()));
+            let seen = calls.clone();
+            let router = Router::new()
+                .route(
+                    "/v1/secret/data/team/api",
+                    get(|| async { Json(json!({"data": {"data": {"token": "t"}}})) }),
+                )
+                .fallback(move |uri: Uri, Json(body): Json<Value>| {
+                    seen.lock().unwrap().push((uri.path().to_string(), body));
+                    let mut answers = answers.lock().unwrap();
+                    let (status, answer) = if uri.path() == "/create" && !answers.is_empty() {
+                        answers.remove(0)
+                    } else {
+                        (200, json!({}))
+                    };
+                    std::future::ready((StatusCode::from_u16(status).unwrap(), Json(answer)))
+                });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router).await });
+
+            let operation = |id: &str| {
+                let operation = OperationSpec {
+                    operation_id: id.to_string(),
+                    method: "POST".to_string(),
+                    path: format!("/{id}"),
+                };
+                (id.to_string(), operation)
+            };
+            let spec = ApiSpec::new(
+                "api".to_string(),
+                base.replacen("http://", "https://", 1),
+                None,
+                json!({}),
+                HashMap::from([operation("create"), operation("use")]),
+                CredentialResolutionPath::StaticRef(CredentialRef {
+                    key: "team/api".to_string(),
+                }),
+            )
+            .unwrap();
+            let workflow = ToolWorkflow::new(
+                "create-and-use".to_string(),
+                String::new(),
+                json!({"type": "object"}),
+                spec.id,
+                vec![
+                    Self::step(
+                        "create",
+                        "{}",
+                        HashMap::from([("id".to_string(), "$.id".to_string())]),
+                        on_error,
+                    ),
+                    Self::step(
+                        "use",
+                        r#"{"id": "{{state.[create.id]}}"}"#,
+                        HashMap::new(),
+                        StepErrorPolicy::AbortWorkflow,
+                    ),
+                ],
+            )
+            .unwrap();
+
+            let file = format!("gateway-steps-{}.db", uuid::Uuid::new_v4());
+            let db = format!("sqlite://{}", std::env::temp_dir().join(file).display());
+            let store = Arc::new(SqliteStore::new(&db).await.unwrap());
+            ApiSpecRepository::save(store.as_ref(), spec).await.unwrap();
+            let mut config = gateway_config_trusting_test_keys("sqlite::memory:");
+            config.openbao_addr = Some(base);
+            config.openbao_token = Some("openbao-test-token".to_string());
+            let events = Arc::new(Events::default());
+            let engine = WorkflowEngine::new(
+                store.clone(),
+                store,
+                HttpClient::loopback_for_tests().unwrap(),
+                CredentialResolver::new(config),
+                events.clone(),
+            );
+            Self {
+                engine,
+                workflow,
+                calls,
+                events,
+            }
+        }
+
+        /// A step read from its stored form, so that a field a step gains
+        /// with a default needs no line here.
+        fn step(
+            id: &str,
+            body: &str,
+            extractors: HashMap<String, String>,
+            on_error: StepErrorPolicy,
+        ) -> WorkflowStep {
+            let stored = json!({
+                "name": id,
+                "operation_id": id,
+                "body_template": body,
+                "extractors": extractors,
+                "on_error": on_error,
+            });
+            serde_json::from_value(stored).unwrap()
+        }
+
+        async fn invoke(&self) -> Result<Value, GatewayError> {
+            self.engine
+                .invoke("exec-1", &self.workflow, json!({}), None, false, None, None)
+                .await
+        }
+
+        fn calls_of(&self, path: &str) -> Vec<Value> {
+            let calls = self.calls.lock().unwrap();
+            let of_path = calls.iter().filter(|(called, _)| called == path);
+            of_path.map(|(_, body)| body.clone()).collect()
+        }
+
+        /// Each step recorded, with the status its API answered.
+        fn steps_recorded(&self) -> Vec<(String, u64)> {
+            let events = self.events.0.lock().unwrap();
+            let steps = events.iter().filter(|(t, _)| t == "WorkflowStepExecuted");
+            steps
+                .map(|(_, event)| {
+                    let step = &event["WorkflowStepExecuted"];
+                    (
+                        step["step_name"].as_str().unwrap().to_string(),
+                        step["http_status"].as_u64().unwrap(),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_answered_503_is_tried_again_and_its_result_reaches_the_next_step() {
+        let api = Upstream::answering(
+            StepErrorPolicy::RetryN(1),
+            &[(503, json!({})), (200, json!({"id": "item-1"}))],
+        )
+        .await;
+        api.invoke().await.expect("the second try succeeded");
+        assert_eq!(api.calls_of("/create").len(), 2);
+        assert_eq!(api.calls_of("/use"), [json!({"id": "item-1"})]);
+        assert_eq!(
+            api.steps_recorded(),
+            [("create".to_string(), 200), ("use".to_string(), 200)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_step_its_api_refuses_ends_the_workflow() {
+        let api = Upstream::answering(
+            StepErrorPolicy::AbortWorkflow,
+            &[(422, json!({"id": "not-a-result"}))],
+        )
+        .await;
+        let err = api.invoke().await.expect_err("422 is no success");
+        assert!(err.to_string().contains("422"), "{err}");
+        assert!(api.calls_of("/use").is_empty(), "the next step ran");
+        assert_eq!(api.steps_recorded(), [("create".to_string(), 422)]);
+    }
+
+    #[tokio::test]
+    async fn only_a_passing_failure_is_tried_again() {
+        for (status, tries) in [(400, 1), (404, 1), (408, 3), (429, 3), (500, 3)] {
+            let answers = [0; 3].map(|_| (status, json!({})));
+            let api = Upstream::answering(StepErrorPolicy::RetryN(2), &answers).await;
+            assert!(api.invoke().await.is_err(), "{status} is no success");
+            assert_eq!(api.calls_of("/create").len(), tries, "tries after {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_that_may_fail_leaves_no_result_behind() {
+        let api = Upstream::answering(
+            StepErrorPolicy::Continue,
+            &[(500, json!({"id": "not-a-result"}))],
+        )
+        .await;
+        let answer = api.invoke().await.expect("the workflow went on");
+        assert_eq!(api.calls_of("/use"), [json!({"id": ""})]);
+        assert_eq!(answer["state"].get("create.id"), None);
     }
 }

@@ -188,6 +188,49 @@ impl HttpClient {
         let resp = self.send(method, url, headers, body).await?;
         Self::refuse_redirect(resp.status())?;
         let status = resp.status().as_u16();
+        Ok((status, Self::json_of(resp, max_response).await?))
+    }
+
+    /// [`HttpClient::execute`] for a caller that wants a result: only a 2xx
+    /// answer is one. Any other status, a redirect's too, comes without its
+    /// body, so nobody takes a refusal for a result.
+    pub async fn execute_for_result(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, SensitiveString)],
+        body: Option<Value>,
+        max_response: Option<u64>,
+    ) -> Result<(u16, Option<Value>), GatewayError> {
+        let resp = self.send(method, url, headers, body).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Ok((status.as_u16(), None));
+        }
+        let status = status.as_u16();
+        // The API carried the call out, so an answer that cannot be read is
+        // not the failed connection that a caller may try again.
+        let result = Self::json_of(resp, max_response)
+            .await
+            .map_err(|err| match err {
+                GatewayError::Http(_) | GatewayError::Serialization(_) => GatewayError::refused(
+                    RefusalCode::RemoteToolError,
+                    format!(
+                        "The API answered {status} with something that is not JSON, or that \
+                         ended early."
+                    ),
+                ),
+                err => err,
+            })?;
+        Ok((status, Some(result)))
+    }
+
+    /// The JSON an answer carries, within the limits of
+    /// [`HttpClient::execute`]; an empty body is `{}`.
+    async fn json_of(
+        resp: reqwest::Response,
+        max_response: Option<u64>,
+    ) -> Result<Value, GatewayError> {
         let bytes = match max_response.filter(|max| *max <= MAX_ANSWER_BYTES) {
             Some(max) => {
                 Self::read_body(resp, max, |_| GatewayError::response_too_large(max)).await?
@@ -204,11 +247,9 @@ impl HttpClient {
             }
         };
         if bytes.is_empty() {
-            Ok((status, serde_json::json!({})))
-        } else {
-            let value: Value = serde_json::from_slice(&bytes)?;
-            Ok((status, value))
+            return Ok(serde_json::json!({}));
         }
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// Call an API operation and give its answer as it came: any status, a
@@ -672,6 +713,38 @@ mod tests {
             }
         });
         format!("http://{address}/v1/items")
+    }
+
+    /// Only a 2xx answer is a result. One that cannot be read is refused as
+    /// the API's failure, which no caller takes for a lost connection.
+    #[tokio::test]
+    async fn only_a_2xx_answer_is_given_as_a_result() {
+        let client = HttpClient::loopback_for_tests().expect("client");
+        for (status, given) in [(200, true), (302, false), (422, false), (503, false)] {
+            let head = format!("HTTP/1.1 {status} Said\r\nconnection: close\r\n\r\n");
+            let url = sending(&head, padded(11)).await;
+            let (answered, result) = client
+                .execute_for_result("GET", &url, &[], None, None)
+                .await
+                .expect("an answer");
+            assert_eq!(answered, status);
+            assert_eq!(result.is_some(), given, "{status}");
+        }
+
+        let url = sending(UNSTATED, b"oops".to_vec()).await;
+        let refused = client
+            .execute_for_result("GET", &url, &[], None, None)
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(GatewayError::Refused {
+                    code: RefusalCode::RemoteToolError,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]

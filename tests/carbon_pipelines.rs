@@ -15,7 +15,7 @@
 //! aegis-orchestrator's is `ci`.
 //!
 //! Every job of every GitHub workflow is in [`JOBS`]: translated, naming the
-//! state that runs it, or not yet, naming why. A job added to a workflow
+//! state that runs it, or not yet or kept on GitHub, naming why. A job added to a workflow
 //! without its entry fails here, as does an entry naming a job or a state
 //! that is not there.
 
@@ -32,9 +32,11 @@ enum Job {
     State(&'static str),
     /// Not translated yet, and why.
     NotYet(&'static str),
+    /// Stays on GitHub after the cutover too, and why.
+    OnGitHub(&'static str),
 }
 
-use Job::{NotYet, State};
+use Job::{NotYet, OnGitHub, State};
 
 /// Every job of `.github/workflows`, by workflow file and job id.
 const JOBS: &[(&str, &str, Job)] = &[
@@ -48,9 +50,9 @@ const JOBS: &[(&str, &str, Job)] = &[
     ),
     ("security.yml", "rust-audit", State("RUST_AUDIT")),
     (
-        "security.yml",
+        "codeql.yml",
         "codeql",
-        NotYet("CodeQL reports to GitHub code scanning, which has no Carbon counterpart; it stays on GitHub until the cutover names its replacement (ADR-0229 D2)"),
+        OnGitHub("the licence of CodeQL allows it in a pipeline only for open source hosted on GitHub.com; it scans each cut on the mirror, after the cutover too (ADR-0229 D1.6, zaru ITEM-719)"),
     ),
     (
         "docker-pr.yml",
@@ -363,6 +365,47 @@ fn every_state_starts_from_start() {
     }
 }
 
+/// The cutover removes the workflows whose jobs run on Carbon. CodeQL has no
+/// such job, so it needs a file of its own that starts by itself. Removing that
+/// file fails here, so the scan cannot end unnoticed.
+#[test]
+fn codeql_stays_on_github_in_a_workflow_that_needs_no_other() {
+    let workflow: Value =
+        serde_norway::from_str(&read(".github/workflows/codeql.yml")).expect("codeql.yml is YAML");
+    let keys = |v: &Value| -> Vec<String> {
+        let mut keys: Vec<String> = v
+            .as_mapping()
+            .expect("a mapping")
+            .keys()
+            .map(|k| k.as_str().expect("a string key").to_string())
+            .collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(keys(&workflow["on"]), ["pull_request", "push", "schedule"]);
+    let every_push: Value = serde_norway::from_str("branches: [main]").unwrap();
+    assert_eq!(workflow["on"]["push"], every_push);
+    assert_eq!(keys(&workflow["jobs"]), ["codeql"]);
+
+    let job = &workflow["jobs"]["codeql"];
+    assert_eq!(keys(job), ["name", "permissions", "runs-on", "steps"]);
+    assert_eq!(job["permissions"]["security-events"].as_str(), Some("write"));
+    let steps = job["steps"].as_sequence().expect("codeql has steps");
+    let actions: Vec<&str> = steps
+        .iter()
+        .filter_map(|s| s["uses"].as_str()?.split('@').next())
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "actions/checkout",
+            "github/codeql-action/init",
+            "github/codeql-action/analyze"
+        ]
+    );
+    assert_eq!(steps[1]["with"]["languages"].as_str(), Some("actions"));
+}
+
 #[test]
 fn every_github_job_has_its_state_or_a_reason() {
     let jobs = github_jobs();
@@ -386,7 +429,7 @@ fn every_github_job_has_its_state_or_a_reason() {
                 states.contains_key(*state),
                 "{file} {job} is translated to {state}, which {PIPELINE} has not"
             ),
-            NotYet(reason) => assert!(
+            NotYet(reason) | OnGitHub(reason) => assert!(
                 !reason.trim().is_empty(),
                 "{file} {job} is not translated and names no reason"
             ),
